@@ -193,6 +193,16 @@ static void sizesVideoOnMain(void) {
     assert(!waitFor(0.1, ^BOOL { return surface.resized; }));
 }
 
+static void playerWindowSurvivesAppDeactivation(void) {
+    [NSApplication sharedApplication];
+    NSWindow *window = makeLiveWindow(@"Fixture", YES);
+    assert(!window.hidesOnDeactivate);
+    assert(window.collectionBehavior & NSWindowCollectionBehaviorMoveToActiveSpace);
+    assert(window.collectionBehavior & NSWindowCollectionBehaviorCanJoinAllApplications);
+    assert(NSHeight(window.contentView.frame) > NSWidth(window.contentView.frame));
+    [window close];
+}
+
 int main(void) {
     @autoreleasepool {
         NSURLRequest *start = liveRequest(LiveStart, @"fixture-session", 35,
@@ -222,6 +232,7 @@ int main(void) {
         rejectsUnexpectedHTTP(start);
         closesAfterPendingStart(start);
         sizesVideoOnMain();
+        playerWindowSurvivesAppDeactivation();
         loopbackVideo();
     }
     puts("Native live-view signaling and video loopback passed");

@@ -52,6 +52,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Bling uses WebRTC to find a network path for the Ring camera you choose.</string>
 </dict>
 </plist>
 PLIST

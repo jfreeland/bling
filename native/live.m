@@ -135,6 +135,38 @@ typedef void (^SignalReply)(NSInteger status, NSData *data);
 static BlingPlayer *activePlayer;
 static NSUInteger retiringPlayers;
 
+static NSPanel *makeLiveWindow(NSString *name, BOOL portrait) {
+    NSRect bounds = portrait ? NSMakeRect(0, 0, 350, 560) : NSMakeRect(0, 0, 640, 360);
+    NSPanel *window = [[NSPanel alloc] initWithContentRect:bounds
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.title = name.length ? name : @"Ring Live View";
+    window.level = NSFloatingWindowLevel;
+    // A permission prompt or another app may take focus while live view starts.
+    window.hidesOnDeactivate = NO;
+    window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+        NSWindowCollectionBehaviorCanJoinAllApplications;
+    window.contentMinSize = NSMakeSize(260, 190);
+    NSPoint pointer = NSEvent.mouseLocation;
+    NSScreen *screen = NSScreen.mainScreen;
+    for (NSScreen *candidate in NSScreen.screens) {
+        if (NSPointInRect(pointer, candidate.frame)) {
+            screen = candidate;
+            break;
+        }
+    }
+    if (screen) {
+        NSRect visible = screen.visibleFrame;
+        NSRect frame = window.frame;
+        frame.size.width = MIN(NSWidth(frame), NSWidth(visible));
+        frame.size.height = MIN(NSHeight(frame), NSHeight(visible));
+        frame.origin = NSMakePoint(NSMidX(visible) - NSWidth(frame) / 2, NSMidY(visible) - NSHeight(frame) / 2);
+        [window setFrame:frame display:NO];
+    } else [window center];
+    return window;
+}
+
 @implementation BlingPlayer {
     NSPanel *_window;
     NSTextField *_message;
@@ -164,16 +196,8 @@ static NSUInteger retiringPlayers;
     _token = token;
     _device = device;
     _deviceID = deviceID;
-    NSRect bounds = portrait ? NSMakeRect(0, 0, 350, 560) : NSMakeRect(0, 0, 640, 360);
-    _window = [[NSPanel alloc] initWithContentRect:bounds
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
-        backing:NSBackingStoreBuffered defer:NO];
-    _window.releasedWhenClosed = NO;
+    _window = makeLiveWindow(name, portrait);
     _window.delegate = self;
-    _window.title = name.length ? name : @"Ring Live View";
-    _window.level = NSFloatingWindowLevel;
-    _window.contentMinSize = NSMakeSize(260, 190);
-    [_window center];
 
     NSView *content = _window.contentView;
     content.wantsLayer = YES;
@@ -193,6 +217,7 @@ static NSUInteger retiringPlayers;
     ]];
     [NSApp activate];
     [_window makeKeyAndOrderFront:nil];
+    if (!NSApp.isActive) [_window orderFrontRegardless];
 
     __weak BlingPlayer *weakSelf = self;
     _renderer = [[BlingVideoRenderer alloc] initWithView:_video firstFrame:^{
