@@ -1,0 +1,104 @@
+namespace bling.ring
+
+/// Transport input. `headers_json` is a JSON object of string values; an empty
+/// `body` means no HTTP body. Both can contain secrets.
+pub struct Request {
+    pub method: str,
+    pub url: str,
+    pub headers_json: str,
+    pub body: str,
+}
+
+@derive(Copy, Eq)
+pub enum CameraKind { Doorbell, Camera }
+
+pub struct Camera {
+    pub id: i64,
+    pub name: str,
+    pub kind: CameraKind,
+}
+
+const RING_USER_AGENT: str = "android:com.ringapp"
+const JSON_CONTENT_TYPE: str = "application/json"
+
+@derive(std.Json)
+priv struct DeviceHeaders {
+    @std.Json(rename: "Authorization")
+    authorization: str,
+    @std.Json(rename: "Accept")
+    accept: str = JSON_CONTENT_TYPE,
+    @std.Json(rename: "Content-Type")
+    content_type: str = JSON_CONTENT_TYPE,
+    @std.Json(rename: "User-Agent")
+    user_agent: str = RING_USER_AGENT,
+    hardware_id: str,
+}
+
+pub fn devices_request(token: str, device_id: str) -> Request {
+    Request {
+        method: "GET",
+        url: "https://api.ring.com/clients_api/ring_devices",
+        headers_json: std.json.encode(DeviceHeaders {
+            authorization: "Bearer ${token}",
+            hardware_id: device_id.clone(),
+        }),
+        body: "",
+    }
+}
+
+@derive(std.Json)
+priv struct WireDevice {
+    kind: str,
+    // Only known camera kinds are required to have camera-shaped fields.
+    @std.Json(raw)
+    id: str = "",
+    @std.Json(raw)
+    description: str = "",
+}
+
+@derive(std.Json)
+priv struct DeviceInventory {
+    doorbots: Option<Vec<WireDevice>>,
+    authorized_doorbots: Option<Vec<WireDevice>>,
+    stickup_cams: Option<Vec<WireDevice>>,
+}
+
+priv fn camera_kind(kind: str) -> Option<CameraKind> {
+    // Known camera and doorbell kinds from OpenRing's RingDevice.deviceType.
+    match kind {
+        "doorbell" | "doorbell_v3" | "doorbell_v4" | "doorbell_v5"
+        | "doorbell_scallop" | "doorbell_scallop_lite" | "doorbell_portal"
+        | "doorbell_graham_cracker" | "lpd_v1" | "lpd_v2" | "lpd_v4"
+        | "jbox_v1" => .Some(.Doorbell),
+        "stickup_cam" | "stickup_cam_v3" | "stickup_cam_v4"
+        | "stickup_cam_elite" | "stickup_cam_lunar" | "stickup_cam_mini"
+        | "spotlightw_v2" | "hp_cam_v1" | "hp_cam_v2" | "floodlight_v1"
+        | "floodlight_v2" | "floodlight_pro" => .Some(.Camera),
+        _ => .None,
+    }
+}
+
+priv fn append_cameras(group: Option<Vec<WireDevice>>, mut seen: std.Set<i64>, mut cameras: buf<Camera>) fails { std.json.Bad } {
+    if group is .Some(rows) {
+        for row in rows.view_of() {
+            if camera_kind(row.kind) is .Some(kind) {
+                let id = std.json.decode<i64>(row.id)?
+                let name = std.json.decode<str>(row.description)?
+                if seen.insert(id) {
+                    cameras.push(Camera { id, name: move name, kind })
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_devices(body: str) -> buf<Camera> fails { std.json.Bad } {
+    let inventory = std.json.decode<DeviceInventory>(body)?
+    let seen = std.Set.new<i64>()
+    let cameras = std.buf.new<Camera>()
+    // Keep the owned name when Ring also returns a shared entry for that ID.
+    append_cameras(inventory.doorbots, mut seen, mut cameras)?
+    append_cameras(inventory.authorized_doorbots, mut seen, mut cameras)?
+    append_cameras(inventory.stickup_cams, mut seen, mut cameras)?
+    cameras
+}

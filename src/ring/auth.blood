@@ -1,0 +1,106 @@
+namespace bling.ring
+
+@derive(std.Json)
+pub struct AuthTokens {
+    pub access_token: str,
+    pub refresh_token: str,
+    pub expires_in: i64,
+}
+
+pub enum AuthResult {
+    Authorized { tokens: AuthTokens },
+    Challenge,
+    InvalidCode,
+    Rejected,
+    RateLimited,
+    Retryable,
+    Malformed,
+}
+
+const ANDROID_CLIENT: str = "ring_official_android"
+const CLIENT_SCOPE: str = "client"
+
+@derive(std.Json)
+priv struct LoginBody {
+    client_id: str = ANDROID_CLIENT,
+    scope: str = CLIENT_SCOPE,
+    grant_type: str = "password",
+    username: str,
+    password: str,
+}
+
+@derive(std.Json)
+priv struct RefreshBody {
+    client_id: str = ANDROID_CLIENT,
+    scope: str = CLIENT_SCOPE,
+    grant_type: str = "refresh_token",
+    refresh_token: str,
+}
+
+@derive(std.Json)
+priv struct AuthHeaders {
+    @std.Json(rename: "Content-Type")
+    content_type: str = JSON_CONTENT_TYPE,
+    @std.Json(rename: "User-Agent")
+    user_agent: str = RING_USER_AGENT,
+    @std.Json(rename: "2fa-support")
+    two_factor_support: str = "true",
+    @std.Json(rename: "2fa-code")
+    two_factor_code: str,
+    hardware_id: str,
+}
+
+priv fn oauth_request(move body: str, code: str, device_id: str) -> Request {
+    Request {
+        method: "POST",
+        url: "https://oauth.ring.com/oauth/token",
+        headers_json: std.json.encode(AuthHeaders {
+            hardware_id: device_id.clone(),
+            two_factor_code: code.clone(),
+        }),
+        body: move body,
+    }
+}
+
+pub fn login_request(email: str, password: str, code: str, device_id: str) -> Request {
+    let body = std.json.encode(LoginBody { username: email.clone(), password: password.clone() })
+    oauth_request(move body, code, device_id)
+}
+
+pub fn refresh_request(token: str, device_id: str) -> Request {
+    let body = std.json.encode(RefreshBody { refresh_token: token.clone() })
+    oauth_request(move body, "", device_id)
+}
+
+@derive(std.Json)
+priv struct AuthErrorBody {
+    error: Option<str>,
+}
+
+priv fn has_verification_error(body: str) -> bool {
+    try {
+        let response = std.json.decode<AuthErrorBody>(body)?
+        match response.error {
+            .Some(message) => message.contains("Verification Code"),
+            .None => false,
+        }
+    } catch { std.json.Bad { .. } => false }
+}
+
+pub fn parse_auth(status: i32, body: str) -> AuthResult {
+    match status {
+        200 => try {
+            let tokens = std.json.decode<AuthTokens>(body)?
+            if tokens.access_token == "" || tokens.refresh_token == "" || tokens.expires_in <= 0 {
+                .Malformed
+            } else {
+                .Authorized { tokens: move tokens }
+            }
+        } catch { std.json.Bad { .. } => .Malformed },
+        400 => if has_verification_error(body) { .InvalidCode } else { .Rejected },
+        401 => .Rejected,
+        412 => .Challenge,
+        429 => .RateLimited,
+        _ => .Retryable,
+    }
+}

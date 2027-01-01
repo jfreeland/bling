@@ -1,0 +1,82 @@
+namespace bling.ring
+
+pub enum TransportOutcome {
+    Http { status: i32, body: str },
+    Offline,
+    Failed,
+    InvalidResponse,
+    RedirectRejected,
+}
+
+pub struct Response {
+    pub ticket: u64,
+    pub outcome: TransportOutcome,
+}
+
+pub service Transport {
+    /// Returns a nonzero request ticket, or zero if the previous request has not been consumed.
+    fn start(request: Request) -> u64
+    fn poll() -> Option<Response>
+    fn cancel()
+    fn new_device_id() -> str
+    /// Nanoseconds from `CLOCK_MONOTONIC_RAW`. It advances during sleep and is not wall time.
+    fn continuous_ns() -> u64
+}
+
+priv extern service TransportSys {
+    fn start(method: [u8], url: [u8], headers: [u8], body: [u8]) -> u64 = "bling_ring_start"
+    fn ready_length() -> i64 = "bling_ring_ready_length"
+    fn take(mut ticket: u64, mut status: i32, mut body: [u8]) -> bool = "bling_ring_take"
+    fn cancel() = "bling_ring_cancel"
+    fn device_id(mut bytes: [u8]) = "bling_ring_device_id"
+    fn continuous_ns() -> u64 = "bling_ring_continuous_ns"
+}
+
+priv layer NativeTransport: Transport needs { TransportSys } {
+    fn start(request: Request) -> u64 {
+        let method = std.bytes.of_str(request.method)
+        let url = std.bytes.of_str(request.url)
+        let headers = std.bytes.of_str(request.headers_json)
+        let body = std.bytes.of_str(request.body)
+        let ticket = TransportSys.start(method.view_of(), url.view_of(), headers.view_of(), body.view_of())
+        std.Vec.zeroize(mut headers)
+        std.Vec.zeroize(mut body)
+        ticket
+    }
+
+    fn poll() -> Option<Response> {
+        let len = TransportSys.ready_length()
+        if len < 0 { return .None }
+        let bytes = std.bytes.Bytes.zeroed(len.to_u64())
+        let ticket: u64 = 0
+        let status: i32 = 0
+        let out = bytes.slice_mut(0, bytes.len())
+        if !TransportSys.take(mut ticket, mut status, mut out) { return .None }
+        let outcome: TransportOutcome = match status {
+            -1 => .Offline,
+            -2 | -4 => .InvalidResponse,
+            -3 => .RedirectRejected,
+            -5 => .Failed,
+            _ => {
+                let decoded: Option<str> = try bytes.to_str()
+                match move decoded {
+                    .Some(body) => .Http { status, body: move body },
+                    .None => .InvalidResponse,
+                }
+            },
+        }
+        bytes.zeroize()
+        .Some(Response { ticket, outcome: move outcome })
+    }
+
+    fn cancel() { TransportSys.cancel() }
+    fn continuous_ns() -> u64 { TransportSys.continuous_ns() }
+
+    fn new_device_id() -> str {
+        let bytes: [u8; 36] = [0u8; 36]
+        TransportSys.device_id(mut bytes)
+        std.text.from_utf8_slice(bytes) ?? ""
+    }
+}
+
+pub layer Transport.Live = { NativeTransport, TransportSys }

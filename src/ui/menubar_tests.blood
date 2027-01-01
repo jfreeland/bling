@@ -1,0 +1,365 @@
+namespace bling
+
+priv fn menu(state: State) -> menubar.Bar {
+    let intent: Option<Intent> = .None
+    menubar.look { mut bar => draw_menu(mut bar, state, mut intent) }
+}
+
+priv fn choose(state: State, action: str) -> Option<Intent> {
+    let intent: Option<Intent> = .None
+    let _ = menubar.press(action) { mut bar => draw_menu(mut bar, state, mut intent) }
+    intent
+}
+
+test "startup with no saved session leaves only the quiet signed-out menu" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.restore()
+        assert !state.session.tick()
+    }
+    let bar = menu(state)
+    assert bar.notices.is_empty()
+    assert bar.show().contains("Sign In")
+    assert !bar.show().contains("Retry")
+    assert !declare_panel(state)
+}
+
+test "Sign In queues one action, and only applying it opens the panel" {
+    let state = State {}
+    let intent = choose(state, "Sign In")
+    assert intent is .Some(.Open)
+    assert !state.panel.open
+    state.open_panel()
+    assert declare_panel(state)
+}
+
+test "closing the sign-in panel hides it and clears the email" {
+    let state = State { panel: menubar.Panel { open: true }, email: "fixture@example.invalid" }
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.apply_intent(.Dismiss, "")
+    }
+    assert !state.panel.open
+    assert state.email == ""
+}
+
+test "quit stops the tray" {
+    let state = State {}
+    let intent: Option<Intent> = .None
+    let bar = menubar.press("Quit Bling") { mut bar => draw_menu(mut bar, state, mut intent) }
+    assert !bar.running
+    assert intent.is_none()
+}
+
+test "a failed panel open is shown once and is not retried" {
+    let state = State { panel: menubar.Panel { open: true, placed: true } }
+    assert declare_panel(state)
+    note_panel_failure(mut state)
+    assert !declare_panel(state)
+    assert !state.panel.open && !state.panel.placed
+    let first = menu(state)
+    assert first.notices.len() == 1
+    assert first.notices[0].title == "Could not open the sign-in panel"
+    state.finish_menu()
+    let second = menu(state)
+    assert second.notices.is_empty()
+    assert second.show().contains("Could not open the sign-in panel")
+    assert !declare_panel(state)
+}
+
+test "Sign In retries a failed panel open" {
+    let state = State { panel: menubar.Panel { open: true, placed: true } }
+    note_panel_failure(mut state)
+    assert choose(state, "Sign In") is .Some(.Open)
+    state.open_panel()
+    assert declare_panel(state)
+    assert state.panel.open
+    let bar = menu(state)
+    assert bar.notices.is_empty()
+    assert !bar.show().contains("Could not open the sign-in panel")
+}
+
+test "the signed-in menu shows named doorbells and cameras as informational rows" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.apply_intent(.Open, "")
+        state.email = "fixture@example.invalid"
+        state.apply_intent(.Submit, "synthetic-password")
+        assert state.session.tick()
+        assert state.session.tick()
+    }
+    let signed_in = menu(state).show()
+    let signed_out = menu(State {}).show()
+    assert signed_in.contains("Front Door — Doorbell")
+    assert signed_in.contains("Garden — Camera")
+    assert !signed_out.contains("Front Door")
+    assert !menu(state).takes_clicks
+    assert choose(state, "Refresh Cameras") is .Some(.Refresh)
+    assert choose(state, "Sign Out") is .Some(.SignOut)
+}
+
+test "camera loading is distinct from a successful empty list" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture { empty: true })
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.apply_intent(.Open, "")
+        state.email = "empty@example.invalid"
+        state.apply_intent(.Submit, "synthetic-password")
+        assert state.session.tick()
+        state.close_completed_panel()
+        let loading = menu(state).show()
+        assert loading.contains("Loading cameras")
+        assert !loading.contains("No Ring cameras")
+        assert !state.panel.open
+        assert state.session.tick()
+    }
+    let empty = menu(state).show()
+    assert empty.contains("No Ring cameras")
+    assert !empty.contains("Loading cameras")
+}
+
+test "an inventory failure hides stale rows and offers a camera retry" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.apply_intent(.Open, "")
+        state.email = "fixture@example.invalid"
+        state.apply_intent(.Submit, "synthetic-password")
+        assert state.session.tick()
+        assert state.session.tick()
+        state.close_completed_panel()
+        fixture.with_mutex { mut pending => pending.offline = true }
+        state.apply_intent(.Refresh, "")
+        assert state.session.tick()
+        let failed = menu(state).show()
+        assert failed.contains("offline")
+        assert !failed.contains("Front Door")
+        assert !failed.contains("No Ring cameras")
+        let .Some(retry) = choose(state, "Retry Cameras") else { assert false; return }
+        state.apply_intent(retry, "")
+        assert state.session.phase == .Working
+        assert !state.panel.open
+        assert state.session.tick()
+        assert menu(state).show().contains("Front Door")
+    }
+}
+
+test "dismissing the panel wins over queued submit and abandons interactive sign-in" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.apply_intent(.Open, "")
+        state.email = "fixture@example.invalid"
+        state.apply_intent(.Submit, "synthetic-password")
+        assert state.session.sign_in_active()
+        state.queue(.Dismiss)
+        state.queue(.Submit)
+        let .Some(intent) = state.intent.take() else { assert false; return }
+        assert intent == .Dismiss
+        state.apply_intent(intent, "")
+        assert !state.session.sign_in_active()
+        assert !state.panel.open
+        assert !state.session.tick()
+        assert !menu(state).show().contains("Front Door")
+    }
+}
+
+test "a close event with no open panel does not cancel background restore" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        ui.desktop.CredentialHost.set("local.bling.app.ring", "device-id", std.bytes.of_str("fixture-device").view_of())?
+        ui.desktop.CredentialHost.set("local.bling.app.ring", "refresh-token", std.bytes.of_str("fixture-refresh").view_of())?
+        state.restore()
+        assert state.session.phase == .Working
+        assert menu(state).show().contains("Restoring Ring session")
+        state.apply_intent(.Dismiss, "")
+        assert state.session.tick()
+        assert state.session.has_session()
+        assert !state.panel.open
+    }
+}
+
+test "Keychain deletion failure offers sign-out retry rather than sign-in or stale cameras" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.apply_intent(.Open, "")
+        state.email = "fixture@example.invalid"
+        state.apply_intent(.Submit, "synthetic-password")
+        assert state.session.tick()
+        assert state.session.tick()
+        state.close_completed_panel()
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        state.apply_intent(.SignOut, "")
+        let denied = menu(state).show()
+        assert denied.contains("Keychain")
+        assert !denied.contains("Sign In") && !denied.contains("Front Door")
+        let .Some(retry) = choose(state, "Retry Sign Out") else { assert false; return }
+        state.apply_intent(retry, "")
+        assert choose(state, "Sign In") is .Some(.Open)
+    }
+}
+
+test "the verification form retries invalid codes and preserves a leading zero" {
+    let state = State {}
+    let fixture = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move fixture)
+    provide { UiFixtureTransport(fixture), ui.desktop.CredentialHost.Memory } {
+        state.apply_intent(.Open, "")
+        state.email = "two-factor@example.invalid"
+        state.apply_intent(.Submit, "synthetic-password")
+        assert state.session.tick()
+        assert form_mode(state) == .Code
+        state.apply_intent(.Submit, "123456")
+        assert state.session.tick()
+        assert form_mode(state) == .Code
+        assert state.session.problem is .Some(.InvalidCode)
+        state.apply_intent(.Submit, "012345")
+        assert state.session.tick()
+        state.close_completed_panel()
+        assert state.session.has_session()
+        assert !state.panel.open
+        assert state.session.tick()
+    }
+}
+
+priv struct EntryProbe {
+    secret_reads: u64 = 0,
+    email_focus: u64 = 0,
+    secret_left: str = "synthetic-password",
+}
+
+priv layer FieldEntry.Probe(probe: Shared<Mutex<EntryProbe>>): FieldEntry {
+    fn email() -> Option<str> { .None }
+    fn secret() -> Option<str> {
+        probe.with_mutex { mut p =>
+            p.secret_reads += 1
+            let secret = p.secret_left.clone()
+            p.secret_left = ""
+            .Some(move secret)
+        }
+    }
+    fn focus_email() -> bool {
+        probe.with_mutex { mut p => p.email_focus += 1 }
+        true
+    }
+    fn focus_secret() -> bool { true }
+    fn blur() {}
+}
+
+test "an unreadable email still consumes the password and restores email focus" {
+    let probe = Shared.new_mutex(EntryProbe {})
+    defer Shared.release_mutex(move probe)
+    let transport = Shared.new_mutex(UiFixture {})
+    defer Shared.release_mutex(move transport)
+    provide { FieldEntry.Probe(probe), UiFixtureTransport(transport), ui.desktop.CredentialHost.Memory, FieldSys } {
+        let state = State { panel: menubar.Panel { open: true } }
+        apply_action(mut state, .Submit, .Password)
+        assert state.input_error
+        assert state.email == ""
+        assert !state.session.sign_in_active()
+        assert probe.with_mutex { p => p.secret_reads == 1 && p.email_focus == 1 && p.secret_left == "" }
+    }
+}
+
+test "submit remains the only action when Tab also requests focus, and dismissal wins" {
+    let state = State {}
+    state.queue(.Submit)
+    state.note_focus(.Primary)
+    state.prepare_turn()
+    assert state.intent is .Some(.Submit)
+    assert state.focus_request.is_none()
+    assert state.intent.take() is .Some(.Submit)
+    assert state.intent.is_none()
+
+    state.queue(.Submit)
+    state.queue(.Dismiss)
+    state.note_focus(.Cancel)
+    state.prepare_turn()
+    assert state.intent is .Some(.Dismiss)
+    assert state.focus_request.is_none()
+    assert state.intent.take() is .Some(.Dismiss)
+    assert state.intent.is_none()
+}
+
+test "the sign-in scene leaves usable native field slots and routes email Tab and Escape" {
+    let state = State {}
+    state.open_panel()
+    let scene = ui.Scene.open<Msg>(128, PANEL_WIDTH, PANEL_HEIGHT)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_panel)
+    let panel = ui.Id.root().child("sign-in")
+    let .Some(email_slot) = scene.rect_of(panel.child("email-slot")) else { assert false; return }
+    let .Some(password_slot) = scene.rect_of(panel.child("password-slot")) else { assert false; return }
+    assert scene.rect_of(panel.child("email")).is_none()
+    assert email_slot.x == 24.0 && email_slot.y == 110.0
+    assert email_slot.w == 308.0 && email_slot.h == 34.0
+    assert password_slot.x == 24.0 && password_slot.y == 168.0
+    assert password_slot.w == 308.0 && password_slot.h == 34.0
+    scene.input_with(mut state, .Key { key: .Escape }, draw_panel, scene_update)
+    assert state.intent.take() is .Some(.Dismiss)
+
+    state.session.phase = .TwoFactor
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_panel)
+    let .Some(code_slot) = scene.rect_of(panel.child("code-slot")) else { assert false; return }
+    assert code_slot.x == 24.0 && code_slot.y == 110.0
+    assert code_slot.w == 308.0 && code_slot.h == 34.0
+    assert scene.rect_of(panel.child("email")).is_none()
+}
+
+priv fn scene_update(mut state: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update_panel(mut state, move msg, mut cmds)
+    move cmds
+}
+
+priv struct UiFixture {
+    ticket: u64 = 0,
+    reply: Option<ring.Response> = .None,
+    empty: bool = false,
+    offline: bool = false,
+}
+
+priv layer UiFixtureTransport(fixture: Shared<Mutex<UiFixture>>): ring.Transport {
+    fn start(request: ring.Request) -> u64 {
+        fixture.with_mutex { mut pending =>
+            pending.ticket += 1
+            let outcome: ring.TransportOutcome = if request.method == "GET" {
+                if pending.offline {
+                    pending.offline = false
+                    .Offline
+                } else {
+                    .Http { status: 200, body: if pending.empty { "{}" } else {
+                        "{\"doorbots\":[{\"kind\":\"doorbell\",\"id\":1,\"description\":\"Front Door\"}],\"stickup_cams\":[{\"kind\":\"stickup_cam\",\"id\":2,\"description\":\"Garden\"}]}"
+                    } }
+                }
+            } else if request.body.contains("two-factor") && !request.headers_json.contains("012345") {
+                if request.headers_json.contains("123456") {
+                    .Http { status: 400, body: "{\"error\":\"Verification Code Invalid\"}" }
+                } else {
+                    .Http { status: 412, body: "{}" }
+                }
+            } else {
+                .Http { status: 200, body: "{\"access_token\":\"fixture-access\",\"refresh_token\":\"fixture-refresh\",\"expires_in\":60}" }
+            }
+            pending.reply = .Some(ring.Response { ticket: pending.ticket, outcome: move outcome })
+            pending.ticket
+        }
+    }
+    fn poll() -> Option<ring.Response> { fixture.with_mutex { mut pending => pending.reply.take() } }
+    fn cancel() {}
+    fn new_device_id() -> str { "fixture-device" }
+    fn continuous_ns() -> u64 { 0 }
+}

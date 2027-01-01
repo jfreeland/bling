@@ -1,0 +1,191 @@
+namespace bling
+
+pub struct State {
+    pub panel: menubar.Panel = menubar.Panel {}
+    pub session: ring.Session = ring.Session.new()
+    pub email: str = ""
+    pub intent: Option<Intent> = .None
+    pub focus_request: Option<ControlFocus> = .None
+    pub input_error: bool = false
+    panel_error: bool = false
+    panel_error_shown: bool = false
+    restoring: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Intent { Open, Dismiss, Submit, Refresh, SignOut }
+
+pub enum Msg {
+    Action { intent: Intent }
+    FocusControl { key: str }
+}
+
+fn draw_menu(mut bar: menubar.Bar, state: State, mut intent: Option<Intent>) {
+    bar.icon("camera")
+    let session = state.session
+    if session.problem is .Some(problem) {
+        bar.note(problem_text(problem))
+    }
+    if session.problem is .Some(.KeychainDelete { .. }) {
+        if bar.item("Retry Sign Out") { intent = .Some(.SignOut) }
+    } else if session.has_session() {
+        bar.note("Ring Cameras")
+        if session.phase == .Working {
+            bar.note("Loading cameras…")
+        } else if session.problem.is_some() {
+            if bar.item("Retry Cameras") { intent = .Some(.Refresh) }
+        } else {
+            if session.inventory_ready {
+                if session.cameras.len() == 0 { bar.note("No Ring cameras found") }
+                for index in 0..session.cameras.len() {
+                    let camera = session.cameras[index]
+                    let kind = if camera.kind == .Doorbell { "Doorbell" } else { "Camera" }
+                    bar.note("${camera.name} — $kind")
+                }
+            }
+            if bar.item("Refresh Cameras") { intent = .Some(.Refresh) }
+        }
+        bar.separator()
+        if bar.item("Sign Out") { intent = .Some(.SignOut) }
+    } else if session.needs_save_retry() {
+        if bar.item("Retry Saving Session") { intent = .Some(.Refresh) }
+        if session.sign_in_active() {
+            if bar.item("Cancel Sign In") { intent = .Some(.Dismiss) }
+        } else {
+            if bar.item("Sign Out") { intent = .Some(.SignOut) }
+        }
+    } else if session.sign_in_active() {
+        bar.note(if session.phase == .TwoFactor { "Waiting for a verification code" } else { "Signing in to Ring…" })
+        if bar.item("Cancel Sign In") { intent = .Some(.Dismiss) }
+    } else if session.phase == .Working {
+        bar.note("Restoring Ring session…")
+    } else {
+        if state.panel.open {
+            if bar.item("Cancel Sign In") { intent = .Some(.Dismiss) }
+        } else {
+            if state.restoring && session.problem.is_some() && session.phase == .SignedOut
+                    && !(session.problem is .Some(.SavedCredentialsInvalid)) {
+                if bar.item("Retry Ring Session") { intent = .Some(.Refresh) }
+            }
+            if bar.item("Sign In") { intent = .Some(.Open) }
+        }
+    }
+    if state.panel_error {
+        if session.sign_in_active() && bar.item("Sign In") { intent = .Some(.Open) }
+        bar.note("Could not open the sign-in panel")
+        if !state.panel_error_shown {
+            bar.notify("Could not open the sign-in panel", "Choose Sign In to try again.")
+        }
+    }
+    bar.separator()
+    bar.quit("Quit Bling")
+}
+
+fn problem_text(problem: ring.SessionProblem) -> str {
+    match problem {
+        .Offline => "You're offline. Reconnect and try again.",
+        .ServiceUnavailable => "Ring is unavailable. Try again shortly.",
+        .TransportFailed => "Could not connect to Ring. Try again.",
+        .RedirectRejected => "Ring sent an unexpected redirect.",
+        .InvalidResponse => "Ring sent an unexpected response.",
+        .InvalidCode => "That code didn't work. Try again.",
+        .MissingCredentials => "Enter your Ring email and password.",
+        .CredentialsRejected => "Ring rejected the email or password.",
+        .SessionRejected => "Ring ended your session. Sign in again.",
+        .RateLimited => "Too many attempts. Try again later.",
+        .AccessExpired => "Ring session expired. Try again.",
+        .SavedCredentialsInvalid => "Saved sign-in is incomplete. Sign in again.",
+        .KeychainRead { error } => if error is .AccessDenied {
+            "Keychain denied access to the session."
+        } else { "Could not read the Ring session in Keychain." },
+        .KeychainWrite { error } => if error is .AccessDenied {
+            "Keychain denied saving the session."
+        } else { "Could not save the Ring session in Keychain." },
+        .KeychainDelete { error } => if error is .AccessDenied {
+            "Keychain denied removing the saved session."
+        } else { "Could not remove the Ring session from Keychain." },
+    }
+}
+
+fn State.finish_menu(mut state: State) { state.panel_error_shown = state.panel_error }
+
+fn State.open_panel(mut state: State) {
+    state.panel_error = false
+    state.panel_error_shown = false
+    if !state.panel.open { state.panel.toggle() }
+}
+
+fn State.close_panel(mut state: State) {
+    state.panel.open = false
+    state.panel.placed = false
+    state.email = ""
+    state.input_error = false
+}
+
+fn State.close_completed_panel(mut state: State) {
+    if state.panel.open && state.session.has_session() { state.close_panel() }
+}
+
+fn State.restore(mut state: State) needs { ring.Transport, ui.desktop.CredentialHost } {
+    state.restoring = true
+    state.session.restore()
+}
+
+fn State.apply_intent(mut state: State, intent: Intent, secret: str)
+        needs { ring.Transport, ui.desktop.CredentialHost } {
+    match intent {
+        .Open => state.open_panel(),
+        .Dismiss => {
+            if state.session.sign_in_active() { state.session.cancel() }
+            state.close_panel()
+        },
+        .Submit => {
+            match form_mode(state) {
+                .Password => {
+                    state.restoring = false
+                    state.session.sign_in(std.text.trim(state.email), secret)
+                },
+                .Code => state.session.verify(secret),
+                _ => (),
+            }
+        },
+        .Refresh => state.session.refresh(),
+        .SignOut => {
+            state.session.sign_out()
+            state.restoring = false
+            state.close_panel()
+        },
+    }
+}
+
+/// A dismissal or sign-out supersedes a submit delivered in the same event batch.
+fn State.queue(mut state: State, intent: Intent) {
+    if state.intent.is_none() || intent == .Dismiss || intent == .SignOut { state.intent = .Some(intent) }
+}
+
+@derive(Copy, Eq)
+pub enum ControlFocus { Primary, Cancel }
+
+/// Keyboard traversal is not an account action and must not occupy that slot.
+fn State.note_focus(mut state: State, target: ControlFocus) {
+    state.focus_request = .Some(target)
+}
+
+/// Submit, dismissal and sign-out are the only action for their turn.
+fn State.prepare_turn(mut state: State) {
+    match state.intent {
+        .Some(.Submit) | .Some(.Dismiss) | .Some(.SignOut) => state.focus_request = .None,
+        _ => (),
+    }
+}
+
+/// Whether the shell should declare the panel. A hidden declaration still calls
+/// `Window.open`, so a closed or failed panel must be omitted entirely.
+fn declare_panel(state: State) -> bool { state.panel.open && !state.panel_error }
+
+/// Records one failed open and stops further declarations until Sign In is chosen again.
+fn note_panel_failure(mut state: State) {
+    if state.panel_error { return }
+    state.panel_error = true
+    state.close_panel()
+}

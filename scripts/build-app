@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+dist="$root/dist"
+mkdir -p "$dist"
+work=$(mktemp -d "$dist/build.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+app="$work/Bling.app"
+mkdir -p "$app/Contents/MacOS"
+"$root/scripts/blood" build bling.main --target arm64-apple-macosx15.0 -o "$app/Contents/MacOS/Bling"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Bling</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.bling.app</string>
+    <key>CFBundleExecutable</key>
+    <string>Bling</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - "$app"
+
+rm -rf -- "$dist/Bling.app"
+mv "$app" "$dist/"
+printf 'Built %s\n' "$dist/Bling.app"

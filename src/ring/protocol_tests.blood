@@ -1,0 +1,199 @@
+namespace bling.ring
+
+test "Ring login preserves the password and sends the verification code as a string header" {
+    let password = "synthetic\"\\\npassword"
+    let request = login_request("example@example.invalid", password, "001234", "test-device")
+    assert request.method == "POST"
+    assert request.url == "https://oauth.ring.com/oauth/token"
+    let headers = std.json.Cursor.new(request.headers_json)
+    assert headers.field("Content-Type")?.as_str()? == "application/json"
+    assert headers.field("hardware_id")?.as_str()? == "test-device"
+    assert headers.field("User-Agent")?.as_str()? == "android:com.ringapp"
+    assert headers.field("2fa-support")?.as_str()? == "true"
+    assert headers.field("2fa-code")?.as_str()? == "001234"
+
+    let body = std.json.Cursor.new(request.body)
+    assert body.field("client_id")?.as_str()? == "ring_official_android"
+    assert body.field("scope")?.as_str()? == "client"
+    assert body.field("grant_type")?.as_str()? == "password"
+    assert body.field("username")?.as_str()? == "example@example.invalid"
+    assert body.field("password")?.as_str()? == password
+    assert body.get_field("refresh_token")?.is_none()
+    assert body.get_field("2fa-code")?.is_none()
+}
+
+test "Ring refresh sends only the refresh grant and the same auth headers" {
+    let request = refresh_request("synthetic-refresh", "test-device")
+    assert request.method == "POST"
+    assert request.url == "https://oauth.ring.com/oauth/token"
+    let headers = std.json.Cursor.new(request.headers_json)
+    assert headers.field("hardware_id")?.as_str()? == "test-device"
+    assert headers.field("Content-Type")?.as_str()? == "application/json"
+    assert headers.field("User-Agent")?.as_str()? == "android:com.ringapp"
+    assert headers.field("2fa-support")?.as_str()? == "true"
+    assert headers.field("2fa-code")?.as_str()? == ""
+
+    let body = std.json.Cursor.new(request.body)
+    assert body.field("client_id")?.as_str()? == "ring_official_android"
+    assert body.field("scope")?.as_str()? == "client"
+    assert body.field("grant_type")?.as_str()? == "refresh_token"
+    assert body.field("refresh_token")?.as_str()? == "synthetic-refresh"
+    assert body.get_field("username")?.is_none()
+    assert body.get_field("password")?.is_none()
+}
+
+test "Ring device discovery sends a bodyless bearer GET" {
+    let request = devices_request("synthetic-access", "test-device")
+    assert request.method == "GET"
+    assert request.url == "https://api.ring.com/clients_api/ring_devices"
+    assert request.body == ""
+    let headers = std.json.Cursor.new(request.headers_json)
+    assert headers.field("Authorization")?.as_str()? == "Bearer synthetic-access"
+    assert headers.field("Accept")?.as_str()? == "application/json"
+    assert headers.field("Content-Type")?.as_str()? == "application/json"
+    assert headers.field("hardware_id")?.as_str()? == "test-device"
+    assert headers.field("User-Agent")?.as_str()? == "android:com.ringapp"
+    assert headers.get_field("2fa-code")?.is_none()
+}
+
+test "Ring authentication separates verification, rejection, throttling and outages" {
+    assert match parse_auth(412, "{\"tsv_state\":\"sms\",\"phone\":\"synthetic\"}") {
+        .Challenge => true, _ => false
+    }
+    assert match parse_auth(400, "{\"error\":\"Invalid Verification Code\"}") {
+        .InvalidCode => true, _ => false
+    }
+    assert match parse_auth(400, "{\"error\":\"invalid_grant\"}") {
+        .Rejected => true, _ => false
+    }
+    assert match parse_auth(400, "{\"error\":\"Invalid Verification Code\"}!") {
+        .Rejected => true, _ => false
+    }
+    assert match parse_auth(401, "{\"error\":\"Invalid Verification Code\"}") {
+        .Rejected => true, _ => false
+    }
+    assert match parse_auth(429, "") { .RateLimited => true, _ => false }
+    assert match parse_auth(503, "") { .Retryable => true, _ => false }
+    assert match parse_auth(0, "") { .Retryable => true, _ => false }
+}
+
+test "Ring authentication reads the rotated refresh token and expiry" {
+    let response = parse_auth(200, "{\"access_token\":\"new-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"client\",\"token_type\":\"Bearer\"}\n")
+    match response {
+        .Authorized(tokens) => {
+            assert tokens.access_token == "new-access"
+            assert tokens.refresh_token == "rotated-refresh"
+            assert tokens.expires_in == 3600
+        }
+        _ => { assert false }
+    }
+}
+
+test "Ring authentication rejects incomplete or malformed success responses" {
+    assert match parse_auth(200, "{\"access_token\":\"access\",\"expires_in\":3600}") {
+        .Malformed => true, _ => false
+    }
+    assert match parse_auth(200, "{\"access_token\":\"\",\"refresh_token\":\"refresh\",\"expires_in\":3600}") {
+        .Malformed => true, _ => false
+    }
+    assert match parse_auth(200, "{\"access_token\":\"access\",\"refresh_token\":\"\",\"expires_in\":3600}") {
+        .Malformed => true, _ => false
+    }
+    assert match parse_auth(200, "{\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_in\":0}") {
+        .Malformed => true, _ => false
+    }
+    assert match parse_auth(200, "{\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_in\":-1}") {
+        .Malformed => true, _ => false
+    }
+    assert match parse_auth(200, "{\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_in\":3600} false") {
+        .Malformed => true, _ => false
+    }
+}
+
+test "Ring inventory deduplicates shared cameras and ignores unsupported device classes" {
+    let cameras = parse_devices(r#"{
+        "doorbots": [{"id":10,"description":"Front Door","kind":"doorbell_v4"}],
+        "authorized_doorbots": [{"id":10,"description":"Shared Front Door","kind":"doorbell_v4"}],
+        "stickup_cams": [
+            {"id":20,"description":"Back Yard","kind":"stickup_cam_v3"},
+            {"id":30,"description":"Future Device","kind":"unknown_model"},
+            {"id":31,"description":"Chime","kind":"chime"}
+        ],
+        "chimes": [{"id":40,"description":"Hall Chime","kind":"chime"}],
+        "alarm": [{"id":50,"description":"Alarm","kind":"stickup_cam"}]
+    }"#)?
+    assert cameras.len() == 2
+    assert cameras[0].id == 10
+    assert cameras[0].name == "Front Door"
+    assert match cameras[0].kind { .Doorbell => true, _ => false }
+    assert cameras[1].id == 20
+    assert cameras[1].name == "Back Yard"
+    assert match cameras[1].kind { .Camera => true, _ => false }
+}
+
+test "Ring inventory ignores unknown classes without camera fields" {
+    let cameras = parse_devices(r#"{
+        "doorbots": [
+            {"id":10,"description":"Front Door","kind":"doorbell_v4"},
+            {"kind":"unknown_model"},
+            {"id":"sensor-12","kind":"sensor"}
+        ]
+    }"#)?
+    assert cameras.len() == 1
+    assert cameras[0].id == 10
+}
+
+test "Ring inventory accepts empty or absent device arrays" {
+    assert parse_devices("{}")?.len() == 0
+    assert parse_devices("{\"doorbots\":[],\"authorized_doorbots\":null,\"stickup_cams\":[]}")?.len() == 0
+}
+
+test "Ring inventory rejects wrong shapes and trailing or nested malformed data" {
+    assert try { let _ = parse_devices("[]")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_devices("{\"doorbots\":false}")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_devices("{\"doorbots\":[{\"id\":\"10\",\"description\":\"Front Door\",\"kind\":\"doorbell\"}]}")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_devices("{\"chimes\":[1,]}")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_devices("{}{")?; false } catch { std.json.Bad { .. } => true }
+}
+
+test "Ring history parses motion and dings with exact IDs and nested device names" {
+    let events = parse_events(r#"[
+        {
+            "id": 9223372036854775807,
+            "kind": "motion",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "doorbot": {"description":"Back Yard"}
+        },
+        {
+            "id": "00042",
+            "kind": "ding",
+            "created_at": 1767225600000,
+            "doorbot": {"description":"Front Door"}
+        },
+        {"kind":"on_demand"}
+    ]"#)?
+    assert events.len() == 2
+    assert events[0].id == "9223372036854775807"
+    assert match events[0].kind { .Motion => true, _ => false }
+    assert match events[0].created_at { .Iso8601(value) => value == "2026-01-01T00:00:00.000Z", _ => false }
+    assert match events[0].device_name { .Some(value) => value == "Back Yard", _ => false }
+    assert events[1].id == "00042"
+    assert match events[1].kind { .Ding => true, _ => false }
+    assert match events[1].created_at { .UnixMillis(value) => value == 1767225600000.0, _ => false }
+    assert match events[1].device_name { .Some(value) => value == "Front Door", _ => false }
+}
+
+test "Ring history accepts empty arrays and optional device names" {
+    assert parse_events("[] \n")?.len() == 0
+    let event = parse_events("[{\"id\":\"known\",\"kind\":\"motion\",\"created_at\":\"2026-01-01T00:00:00Z\"}]")?
+    assert event.len() == 1
+    assert event[0].device_name.is_none()
+}
+
+test "Ring history rejects malformed JSON and invalid motion fields" {
+    assert try { let _ = parse_events("{\"events\":[]}")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_events("[")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_events("[] true")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_events("[{\"id\":1.5,\"kind\":\"motion\",\"created_at\":1}]")?; false } catch { std.json.Bad { .. } => true }
+    assert try { let _ = parse_events("[{\"id\":\"known\",\"kind\":\"motion\",\"created_at\":false}]")?; false } catch { std.json.Bad { .. } => true }
+}

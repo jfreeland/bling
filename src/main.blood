@@ -1,0 +1,129 @@
+namespace bling
+
+fn apply_action(mut state: State, intent: Intent, attached: FormMode)
+        needs { FieldEntry, ring.Transport, ui.desktop.CredentialHost } {
+    let mode = form_mode(state)
+    match intent {
+        .Submit => {
+            if !mode.has_field() || mode != attached { return }
+            state.input_error = false
+            if mode == .Password {
+                match FieldEntry.email() {
+                    .Some(email) => state.email = std.text.trim(email),
+                    .None => {
+                        state.input_error = true
+                        if FieldEntry.secret() is .Some(secret) { std.text.zeroize(mut secret) }
+                        if !FieldEntry.focus_email() { FieldEntry.blur() }
+                        return
+                    },
+                }
+            }
+            if FieldEntry.secret() is .Some(secret) {
+                state.apply_intent(.Submit, secret)
+                std.text.zeroize(mut secret)
+            } else {
+                state.input_error = true
+            }
+            if form_mode(state) == mode {
+                let focused = if mode == .Password && std.text.trim(state.email) == "" {
+                    FieldEntry.focus_email()
+                } else {
+                    FieldEntry.focus_secret()
+                }
+                if !focused { FieldEntry.blur() }
+            }
+        },
+        _ => state.apply_intent(intent, ""),
+    }
+}
+
+fn focus_requested_control(mut app: ui.app.Runner<ui.app.Main, Msg>, mut state: State, target: ControlFocus)
+        needs { ui.WindowHost } {
+    let key = if target == .Primary { "primary" } else { "cancel" }
+    let _ = app.send(mut state, ui.app.MAIN, Msg.FocusControl { key }, update_panel)
+}
+
+pub fn main() {
+    provide { menubar.Host, ui.WindowHost, ring.Session.Live, FieldSys, FieldEntry.Live } {
+        let tray = menubar.open()
+        defer tray.close()
+        let app = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer app.close()
+        defer FieldSys.hide()
+        app.set_quit_policy(.Explicit)
+
+        let state = State {}
+        let attached: FormMode = .Hidden
+        state.restore()
+        loop {
+            let tray_intent: Option<Intent> = .None
+            if !tray.update({ mut bar => draw_menu(mut bar, state, mut tray_intent) }) { break }
+            state.finish_menu()
+
+            // Both the tray and the panel have now delivered their events for
+            // the previous pump. Apply cancellation/sign-out before polling.
+            if tray_intent is .Some(intent) { state.queue(intent) }
+            state.prepare_turn()
+            if state.intent.take() is .Some(intent) {
+                apply_action(mut state, intent, attached)
+                app.invalidate(ui.app.MAIN)
+                app.wake_now()
+            }
+            if state.focus_request.take() is .Some(target) {
+                focus_requested_control(mut app, mut state, target)
+                app.invalidate(ui.app.MAIN)
+            }
+            if state.session.tick() {
+                app.invalidate(ui.app.MAIN)
+                app.wake_now()
+            }
+            state.close_completed_panel()
+
+            let mode = form_mode(state)
+            if attached != .Hidden && attached != mode {
+                FieldSys.hide()
+                attached = .Hidden
+            }
+            // URLSession completion does not wake AppKit. Idle AppKit waits
+            // can be longer; the native event queue wakes for tray actions.
+            app.set_idle_wait_ms(if mode.has_field() && mode != attached {
+                0
+            } else if state.session.phase == .Working { 100 } else { 500 })
+            tray.place(mut state.panel, PANEL_WIDTH, PANEL_HEIGHT)
+            let running = app.next(mut state,
+                { state, mut shell =>
+                    if !declare_panel(state) { return }
+                    let origin = state.panel.at.map({ move spot => ui.app.Point.new(spot.x, spot.y) })
+                    shell.window_with(ui.app.MAIN, PANEL_TITLE, ui.app.WindowSpec {
+                        kind: .FloatingPanel {
+                            size: ui.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
+                            origin
+                            visible: true
+                        }
+                    })
+                    shell.on_close(Msg.Action { intent: .Dismiss })
+                },
+                { _, state, mut view => draw_panel(state, mut view) },
+                update_panel
+            )
+            if !running || app.quit_requested() { break }
+            if app.has_open_error(ui.app.MAIN) {
+                FieldSys.hide()
+                attached = .Hidden
+                note_panel_failure(mut state)
+                continue
+            }
+            absorb_field_signal(mut state)
+            // Wait until the first runner turn has created, shown and painted
+            // the window. It installs the initial Metal responder on show.
+            if mode.has_field() && attached != mode && !(state.intent is .Some(.Dismiss)) {
+                let focused = show_secure_field(mode) && if mode == .Password { FieldSys.focus_email() } else { FieldSys.focus() }
+                if focused { attached = mode }
+                else {
+                    FieldSys.blur()
+                    note_panel_failure(mut state)
+                }
+            }
+        }
+    }
+}

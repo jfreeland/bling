@@ -1,0 +1,46 @@
+namespace bling.ring
+
+@derive(Copy, Eq)
+pub enum EventKind { Motion, Ding }
+
+pub enum EventTime {
+    /// Original ISO 8601 text from Ring.
+    Iso8601 { value: str },
+    UnixMillis { value: f64 },
+}
+
+pub struct Event {
+    pub id: str,
+    pub kind: EventKind,
+    pub created_at: EventTime,
+    pub device_name: Option<str>,
+}
+
+pub fn parse_events(body: str) -> buf<Event> fails { std.json.Bad } {
+    let history = std.json.Cursor.new(body)
+    let events = std.buf.new<Event>()
+    while history.next_elem()? is .Some(row) {
+        let kind: EventKind = match row.field("kind")?.as_str()? {
+            "motion" => .Motion,
+            "ding" => .Ding,
+            _ => { continue },
+        }
+        let wire_id = row.field("id")?
+        let id = if wire_id.kind()? is .Str { wire_id.as_str()? } else { "${wire_id.as_i64()?}" }
+        let wire_time = row.field("created_at")?
+        let created_at: EventTime = if wire_time.kind()? is .Str {
+            .Iso8601 { value: wire_time.as_str()? }
+        } else {
+            .UnixMillis { value: wire_time.as_f64()? }
+        }
+        let device_name: Option<str> = match row.opt_field("doorbot")? {
+            .Some(doorbot) => doorbot.opt_str("description")?,
+            .None => .None,
+        }
+        events.push(Event { id: move id, kind, created_at: move created_at, device_name: move device_name })
+    }
+    if !history.at_end() {
+        fail std.json.Bad { at: history.offset(), expected: "end of history document", found: .Other }
+    }
+    events
+}

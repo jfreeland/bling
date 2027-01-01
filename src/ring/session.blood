@@ -1,0 +1,479 @@
+namespace bling.ring
+
+@derive(Copy, Eq)
+pub enum SessionPhase { SignedOut, Working, TwoFactor, SignedIn, ReauthenticationRequired }
+
+pub enum SessionProblem {
+    Offline,
+    ServiceUnavailable,
+    TransportFailed,
+    RedirectRejected,
+    InvalidResponse,
+    InvalidCode,
+    MissingCredentials,
+    CredentialsRejected,
+    SessionRejected,
+    RateLimited,
+    AccessExpired,
+    SavedCredentialsInvalid,
+    KeychainRead { error: ui.desktop.CredentialError },
+    KeychainWrite { error: ui.desktop.CredentialError },
+    KeychainDelete { error: ui.desktop.CredentialError },
+}
+
+@derive(Copy, Eq)
+priv enum Operation { Login, Verify, Refresh, RefreshAfter401, Devices, DevicesRetried }
+
+priv struct Pending {
+    ticket: u64,
+    operation: Operation,
+}
+
+priv struct StagedAuth {
+    tokens: AuthTokens,
+    expires_at: u64,
+    retried: bool,
+    interactive: bool,
+}
+
+pub struct Session {
+    pub phase: SessionPhase = .SignedOut,
+    pub problem: Option<SessionProblem> = .None,
+    pub cameras: buf<Camera> = std.buf.new<Camera>(),
+    pub inventory_ready: bool = false,
+    priv pending: Option<Pending> = .None,
+    priv device_id: str = "",
+    priv email: str = "",
+    // Secret<Vec<u8>> is linear; Runner.next requires storable UI state.
+    priv password: Vec<u8> = [],
+    priv access_token: str = "",
+    priv expires_at: u64 = 0,
+    priv auth_started: u64 = 0,
+    priv staged: Option<StagedAuth> = .None,
+    priv signed_in: bool = false,
+    priv delete_failed: bool = false,
+}
+
+pub layer Session.Live = { Transport.Live, ui.desktop.CredentialHost.Live, ui.desktop.KeychainSys }
+
+pub fn Session.new() -> Session { Session {} }
+
+/// True once authorization is saved, even while the camera list is loading.
+pub fn Session.has_session(s: Session) -> bool { s.signed_in }
+
+/// `refresh` will retry saving an already issued token before another HTTP request.
+pub fn Session.needs_save_retry(s: Session) -> bool { s.staged.is_some() }
+
+/// True while the user can abandon an interactive sign-in or verification.
+/// A staged restore or refresh is not sign-in, even when its Keychain save is still pending.
+pub fn Session.sign_in_active(s: Session) -> bool {
+    if s.phase == .TwoFactor { return true }
+    if s.staged is .Some(auth) && auth.interactive { return true }
+    match s.pending {
+        .Some(pending) => pending.operation == .Login || pending.operation == .Verify,
+        .None => false,
+    }
+}
+
+priv const CREDENTIAL_SERVICE: str = "local.bling.app.ring"
+priv const DEVICE_ACCOUNT: str = "device-id"
+priv const REFRESH_ACCOUNT: str = "refresh-token"
+
+/// Elapsed time comes from the transport's continuous clock. Wall adjustments and
+/// sleep-paused uptime must not lengthen or shorten a token lifetime.
+priv fn Session.note_auth_start(mut s: Session) needs { Transport } {
+    s.auth_started = Transport.continuous_ns()
+}
+
+priv fn Session.access_usable(s: Session) -> bool needs { Transport } {
+    if s.access_token == "" { return false }
+    let now = Transport.continuous_ns()
+    if now < s.auth_started { return false }
+    now < s.expires_at
+}
+
+priv fn lifetime_end(started: u64, expires_in: i64) -> u64 {
+    std.u64.saturating_add(started, std.u64.saturating_mul(expires_in.to_u64(), 1_000_000_000))
+}
+
+priv fn Session.clear_login(mut s: Session) {
+    std.Vec.zeroize(mut s.password)
+    s.password = []
+    std.text.zeroize(mut s.email)
+    s.email = ""
+}
+
+priv fn Session.clear_access(mut s: Session) {
+    std.text.zeroize(mut s.access_token)
+    s.access_token = ""
+    s.expires_at = 0
+}
+
+priv fn Session.settle(mut s: Session) {
+    s.phase = if s.signed_in { .SignedIn } else { .SignedOut }
+}
+
+priv fn Session.fail_operation(mut s: Session, move problem: SessionProblem, keep_challenge: bool) {
+    s.problem = .Some(move problem)
+    if keep_challenge {
+        s.phase = .TwoFactor
+    } else {
+        s.clear_login()
+        s.settle()
+    }
+}
+
+priv fn Session.begin(mut s: Session, move request: Request, operation: Operation) -> bool needs { Transport } {
+    let ticket = Transport.start(request)
+    std.text.zeroize(mut request.headers_json)
+    std.text.zeroize(mut request.body)
+    if ticket == 0 {
+        s.problem = .Some(.TransportFailed)
+        return false
+    }
+    s.pending = .Some(Pending { ticket, operation })
+    s.problem = .None
+    s.phase = .Working
+    true
+}
+
+priv fn read_credential(account: str) -> str needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let bytes = ui.desktop.CredentialHost.get(CREDENTIAL_SERVICE, account)?
+    defer wipe_bytes(mut bytes)
+    let value = std.text.from_utf8(bytes) catch { std.Malformed => fail .InvalidSecret }
+    if value == "" { fail .InvalidSecret }
+    move value
+}
+
+priv fn wipe_bytes(mut bytes: Vec<u8>) { std.Vec.zeroize(mut bytes) }
+
+priv fn write_credential(account: str, value: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let bytes = std.bytes.of_str(value)
+    defer wipe_bytes(mut bytes)
+    ui.desktop.validate_credential_secret(bytes.view_of())?
+    ui.desktop.CredentialHost.set(CREDENTIAL_SERVICE, account, bytes.view_of())?
+}
+
+priv fn durable_secret(value: str) -> bool {
+    let bytes = std.bytes.of_str(value)
+    defer wipe_bytes(mut bytes)
+    try { ui.desktop.validate_credential_secret(bytes.view_of())?; true } catch { _ => false }
+}
+
+priv fn permanent_credential_error(error: ui.desktop.CredentialError) -> bool {
+    error is .InvalidSecret || error is .InvalidKey
+}
+
+priv fn Session.load_device(mut s: Session, create: bool) -> bool needs { Transport, ui.desktop.CredentialHost } {
+    try {
+        s.device_id = read_credential(DEVICE_ACCOUNT)?
+        true
+    } catch {
+        ui.desktop.CredentialError.NotFound => {
+            if !create {
+                s.problem = .Some(.SavedCredentialsInvalid)
+                return false
+            }
+            let id = Transport.new_device_id()
+            if !durable_secret(id) {
+                s.problem = .Some(.InvalidResponse)
+                return false
+            }
+            try {
+                write_credential(DEVICE_ACCOUNT, id)?
+                s.device_id = move id
+                true
+            } catch { error => {
+                s.problem = if permanent_credential_error(error) { .Some(.InvalidResponse) } else { .Some(.KeychainWrite { error }) }
+                false
+            } }
+        },
+        error => {
+            s.problem = if permanent_credential_error(error) { .Some(.SavedCredentialsInvalid) } else { .Some(.KeychainRead { error }) }
+            false
+        },
+    }
+}
+
+priv fn Session.begin_refresh(mut s: Session, after_401: bool) needs { Transport, ui.desktop.CredentialHost } {
+    s.clear_access()
+    try {
+        let token = read_credential(REFRESH_ACCOUNT)?
+        if s.load_device(false) {
+            s.note_auth_start()
+            let operation: Operation = if after_401 { .RefreshAfter401 } else { .Refresh }
+            let request = refresh_request(token, s.device_id)
+            let _ = s.begin(move request, operation)
+        }
+        std.text.zeroize(mut token)
+    } catch {
+        ui.desktop.CredentialError.NotFound => {
+            if s.signed_in {
+                s.invalidate_session()
+                s.phase = .ReauthenticationRequired
+                s.problem = .Some(.SavedCredentialsInvalid)
+                return
+            }
+            s.problem = .None
+        },
+        error => {
+            s.problem = if permanent_credential_error(error) { .Some(.SavedCredentialsInvalid) } else { .Some(.KeychainRead { error }) }
+        },
+    }
+    if s.pending.is_none() { s.settle() }
+}
+
+pub fn Session.restore(mut s: Session) needs { Transport, ui.desktop.CredentialHost } {
+    if s.phase != .SignedOut || s.delete_failed || s.staged.is_some() { return }
+    s.begin_refresh(false)
+}
+
+pub fn Session.sign_in(mut s: Session, email: str, password: str) needs { Transport, ui.desktop.CredentialHost } {
+    if s.phase == .Working || s.phase == .TwoFactor || s.signed_in || s.delete_failed || s.staged.is_some() { return }
+    if email == "" || password == "" {
+        s.problem = .Some(.MissingCredentials)
+        return
+    }
+    if !s.load_device(true) { return }
+    s.note_auth_start()
+    let request = login_request(email, password, "", s.device_id)
+    if s.begin(move request, .Login) {
+        s.email = email.clone()
+        s.password = std.bytes.of_str(password)
+    }
+}
+
+pub fn Session.verify(mut s: Session, code: str) needs { Transport } {
+    if s.phase != .TwoFactor { return }
+    if code == "" {
+        s.problem = .Some(.InvalidCode)
+        return
+    }
+    // The stored bytes came from a valid str. Only create a str for serialization.
+    let password = std.text.from_utf8(s.password) ?? ""
+    s.note_auth_start()
+    let request = login_request(s.email, password, code, s.device_id)
+    std.text.zeroize(mut password)
+    let _ = s.begin(move request, .Verify)
+}
+
+priv fn Session.begin_devices(mut s: Session, retried: bool) needs { Transport } {
+    if !s.access_usable() {
+        s.clear_access()
+        s.fail_operation(.AccessExpired, false)
+        return
+    }
+    let operation: Operation = if retried { .DevicesRetried } else { .Devices }
+    let request = devices_request(s.access_token, s.device_id)
+    if !s.begin(move request, operation) { s.settle() }
+}
+
+priv fn Session.persist_auth(mut s: Session) needs { Transport, ui.desktop.CredentialHost } {
+    let .Some(auth) = s.staged else { return }
+    let result = try write_credential(REFRESH_ACCOUNT, auth.tokens.refresh_token)
+    if result is .Err(error) {
+        if permanent_credential_error(error) {
+            s.discard_staged()
+            s.fail_operation(.InvalidResponse, false)
+        } else {
+            s.fail_operation(.KeychainWrite { error }, false)
+        }
+        return
+    }
+    let .Some(auth) = s.staged.take() else { return }
+    s.clear_access()
+    s.access_token = move auth.tokens.access_token
+    std.text.zeroize(mut auth.tokens.refresh_token)
+    s.expires_at = auth.expires_at
+    s.signed_in = true
+    s.begin_devices(auth.retried)
+}
+
+pub fn Session.refresh(mut s: Session) needs { Transport, ui.desktop.CredentialHost } {
+    if s.phase == .Working || s.phase == .TwoFactor || s.phase == .ReauthenticationRequired || s.delete_failed { return }
+    if s.staged.is_some() {
+        s.persist_auth()
+    } else if s.access_usable() {
+        s.begin_devices(false)
+    } else {
+        s.begin_refresh(false)
+    }
+}
+
+@derive(std.Json)
+priv struct RejectionDocument { error: str }
+
+/// OAuth 401 is an unambiguous grant rejection. A 400 deletes the saved token only
+/// for the confirmed `invalid_grant` code; other structured errors are not proof.
+priv fn refresh_grant_rejected(status: i32, body: str) -> bool {
+    if status == 401 { return true }
+    if status != 400 { return false }
+    try {
+        let rejection = std.json.decode<RejectionDocument>(body)?
+        rejection.error == "invalid_grant"
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn wipe_tokens(mut tokens: AuthTokens) {
+    std.text.zeroize(mut tokens.access_token)
+    std.text.zeroize(mut tokens.refresh_token)
+}
+
+priv fn Session.handle_auth(mut s: Session, operation: Operation, status: i32, body: str)
+        needs { Transport, ui.desktop.CredentialHost } {
+    let verifying = operation == .Verify
+    let refreshing = operation == .Refresh || operation == .RefreshAfter401
+    match parse_auth(status, body) {
+        .Authorized(tokens) => {
+            s.clear_login()
+            if !durable_secret(tokens.refresh_token) {
+                wipe_tokens(mut tokens)
+                s.fail_operation(.InvalidResponse, false)
+                return
+            }
+            let expires_at = lifetime_end(s.auth_started, tokens.expires_in)
+            let interactive = operation == .Login || operation == .Verify
+            s.staged = .Some(StagedAuth { tokens: move tokens, expires_at, retried: operation == .RefreshAfter401, interactive })
+            s.persist_auth()
+        },
+        .Challenge => {
+            if refreshing {
+                s.fail_operation(.InvalidResponse, false)
+            } else {
+                s.phase = .TwoFactor
+            }
+        },
+        .InvalidCode => {
+            if refreshing {
+                s.fail_operation(.InvalidResponse, false)
+            } else {
+                s.fail_operation(.InvalidCode, verifying)
+            }
+        },
+        .Rejected => {
+            if refreshing && refresh_grant_rejected(status, body) {
+                s.reject_session()
+            } else if refreshing || !refresh_grant_rejected(status, body) {
+                // A 400 that is not a confirmed grant rejection is not proof the
+                // password or pending verification challenge should be discarded.
+                s.fail_operation(.InvalidResponse, verifying)
+            } else {
+                s.fail_operation(.CredentialsRejected, false)
+            }
+        },
+        .RateLimited => s.fail_operation(.RateLimited, verifying),
+        .Retryable => s.fail_operation(.ServiceUnavailable, verifying),
+        .Malformed => s.fail_operation(.InvalidResponse, verifying),
+    }
+}
+
+priv fn Session.handle_devices(mut s: Session, operation: Operation, status: i32, body: str)
+        needs { Transport, ui.desktop.CredentialHost } {
+    match status {
+        200 => try {
+            s.cameras = parse_devices(body)?
+            s.inventory_ready = true
+            s.settle()
+        } catch { std.json.Bad { .. } => s.fail_operation(.InvalidResponse, false) },
+        401 => {
+            // A device 401 can reject one access token. It does not prove the
+            // refresh token just saved is invalid, so never delete it from this status.
+            if operation == .DevicesRetried {
+                s.clear_access()
+                s.fail_operation(.ServiceUnavailable, false)
+            } else {
+                s.begin_refresh(true)
+            }
+        },
+        429 => s.fail_operation(.RateLimited, false),
+        _ => s.fail_operation(.ServiceUnavailable, false),
+    }
+}
+
+/// Reports whether a matching completion was applied this turn.
+pub fn Session.tick(mut s: Session) -> bool needs { Transport, ui.desktop.CredentialHost } {
+    let .Some(response) = Transport.poll() else { return false }
+    let .Some(pending) = s.pending else { return false }
+    if response.ticket != pending.ticket { return false }
+    let operation = pending.operation
+    s.pending = .None
+    match move response.outcome {
+        .Http { status, body } => {
+            if operation == .Devices || operation == .DevicesRetried {
+                s.handle_devices(operation, status, body)
+            } else {
+                s.handle_auth(operation, status, body)
+            }
+            std.text.zeroize(mut body)
+        },
+        .Offline => s.fail_operation(.Offline, operation == .Verify),
+        .Failed => s.fail_operation(.TransportFailed, operation == .Verify),
+        .RedirectRejected => s.fail_operation(.RedirectRejected, operation == .Verify),
+        .InvalidResponse => s.fail_operation(.InvalidResponse, operation == .Verify),
+    }
+    true
+}
+
+pub fn Session.cancel(mut s: Session) needs { Transport } {
+    // Closed or absent UI is not cancellation. Only an explicit sign-in abandon
+    // reaches here, and it must not stop startup restore or a camera refresh.
+    if !s.sign_in_active() { return }
+    let drop_request = match s.pending {
+        .Some(pending) => pending.operation == .Login || pending.operation == .Verify,
+        .None => false,
+    }
+    if drop_request {
+        Transport.cancel()
+        s.pending = .None
+    }
+    s.discard_staged()
+    s.clear_login()
+    s.problem = .None
+    s.settle()
+}
+
+priv fn Session.discard_staged(mut s: Session) {
+    if s.staged.take() is .Some(auth) {
+        wipe_tokens(mut auth.tokens)
+    }
+}
+
+priv fn Session.invalidate_session(mut s: Session) {
+    s.clear_login()
+    s.clear_access()
+    s.discard_staged()
+    s.signed_in = false
+    s.inventory_ready = false
+    s.cameras.clear()
+}
+
+priv fn Session.delete_refresh(mut s: Session) needs { ui.desktop.CredentialHost } {
+    s.delete_failed = false
+    try {
+        ui.desktop.CredentialHost.delete(CREDENTIAL_SERVICE, REFRESH_ACCOUNT)?
+    } catch {
+        ui.desktop.CredentialError.NotFound => return,
+        error => {
+            s.delete_failed = true
+            s.problem = .Some(.KeychainDelete { error })
+        },
+    }
+}
+
+priv fn Session.reject_session(mut s: Session) needs { ui.desktop.CredentialHost } {
+    s.invalidate_session()
+    s.phase = .ReauthenticationRequired
+    s.problem = .Some(.SessionRejected)
+    s.delete_refresh()
+}
+
+pub fn Session.sign_out(mut s: Session) needs { Transport, ui.desktop.CredentialHost } {
+    if s.pending.is_some() {
+        Transport.cancel()
+        s.pending = .None
+    }
+    s.invalidate_session()
+    s.phase = .SignedOut
+    s.problem = .None
+    s.delete_refresh()
+}

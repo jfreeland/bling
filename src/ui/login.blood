@@ -1,0 +1,166 @@
+namespace bling
+
+const PANEL_TITLE: str = "Bling — Ring Sign-In"
+const PANEL_WIDTH: f32 = 356.0
+const PANEL_HEIGHT: f32 = 312.0
+priv const MARGIN: f32 = 24.0
+priv const HEADLINE_H: f32 = 34.0
+priv const INTRO_H: f32 = 28.0
+priv const LABEL_H: f32 = 24.0
+priv const FIELD_H: f32 = 34.0
+priv const FORM_H: f32 = 2.0 * (LABEL_H + FIELD_H)
+
+@derive(Copy, Eq)
+enum FormMode { Hidden, Password, Code, Working, Save }
+
+fn form_mode(state: State) -> FormMode {
+    if !declare_panel(state) { return .Hidden }
+    if state.session.phase == .Working { return .Working }
+    if state.session.phase == .TwoFactor { return .Code }
+    if state.session.needs_save_retry() { return .Save }
+    .Password
+}
+
+fn FormMode.has_field(mode: FormMode) -> bool { mode == .Password || mode == .Code }
+
+extern service FieldSys {
+    fn show(mode: u8, x: f32, top: f32, width: f32, height: f32) -> bool = "bling_field_show"
+    fn hide() = "bling_field_hide"
+    fn focus() -> bool = "bling_field_focus"
+    fn focus_email() -> bool = "bling_field_focus_email"
+    fn blur() = "bling_field_blur"
+    fn event() -> u8 = "bling_field_event"
+    fn take(mut out: [u8]) -> i64 = "bling_field_take"
+    fn take_email(mut out: [u8]) -> i64 = "bling_field_take_email"
+}
+
+fn show_secure_field(mode: FormMode) -> bool needs { FieldSys } {
+    let top = MARGIN + HEADLINE_H + INTRO_H + LABEL_H
+    let width = PANEL_WIDTH - 2.0 * MARGIN
+    if mode == .Password {
+        FieldSys.show(3, MARGIN, top, width, FIELD_H) &&
+            FieldSys.show(1, MARGIN, top + FIELD_H + LABEL_H, width, FIELD_H)
+    } else {
+        FieldSys.show(2, MARGIN, top, width, FIELD_H)
+    }
+}
+
+fn absorb_field_signal(mut state: State) needs { FieldSys } {
+    match FieldSys.event() {
+        1 => state.queue(.Submit),
+        2 => state.queue(.Dismiss),
+        4 => state.note_focus(.Primary),
+        5 => state.note_focus(.Cancel),
+        _ => (),
+    }
+}
+
+fn take_email() -> Option<str> needs { FieldSys } {
+    let bytes = std.bytes.Bytes.zeroed(512)
+    defer bytes.zeroize()
+    let out = bytes.slice_mut(0, bytes.len())
+    let len = FieldSys.take_email(mut out)
+    if len < 0 { return .None }
+    try std.text.from_utf8_slice(bytes.view_of()[..len.to_u64()])
+}
+
+service FieldEntry {
+    fn email() -> Option<str>
+    fn secret() -> Option<str>
+    fn focus_email() -> bool
+    fn focus_secret() -> bool
+    fn blur()
+}
+
+layer FieldEntry.Live: FieldEntry needs { FieldSys } {
+    fn email() -> Option<str> { take_email() }
+    fn secret() -> Option<str> { take_secret() }
+    fn focus_email() -> bool { FieldSys.focus_email() }
+    fn focus_secret() -> bool { FieldSys.focus() }
+    fn blur() { FieldSys.blur() }
+}
+
+fn take_secret() -> Option<str> needs { FieldSys } {
+    let bytes = std.bytes.Bytes.zeroed(4096)
+    defer bytes.zeroize()
+    let out = bytes.slice_mut(0, bytes.len())
+    let len = FieldSys.take(mut out)
+    if len < 0 { return .None }
+    try std.text.from_utf8_slice(bytes.view_of()[..len.to_u64()])
+}
+
+fn update_panel(mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Action { intent } => state.queue(intent),
+        .FocusControl { key } => {
+            if form_mode(state).has_field() {
+                cmds.focus(ui.Id.root().child("sign-in").child("actions").child(key))
+            }
+        },
+    }
+}
+
+fn draw_panel(state: State, mut view: ui.View<Msg>) {
+    let mode = form_mode(state)
+    let background = view.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1C1C1E, 1.0)) })
+    let heading = view.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0))
+        font: ui.Font.aligned(22.0, ui.FACE_MEDIUM, .Left)
+    })
+    let label = view.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF0F0F2, 1.0))
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Left)
+    })
+    let secondary = view.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xBDBDC5, 1.0))
+        font: ui.Font.aligned(13.0, 0, .Left)
+    })
+    let error = view.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFFB8AB, 1.0))
+        font: ui.Font.aligned(12.0, 0, .Left)
+    })
+    view.key(.Escape, ui.Mods {}, Msg.Action { intent: .Dismiss })
+    view.col("sign-in", ui.Box { style: background, w: .Fill, h: .Fill, pad: ui.Insets.all(MARGIN) }) { mut view =>
+        let title = if mode == .Code { "Verify your Ring sign-in" } else { "Sign in to Ring" }
+        let intro = match mode {
+            .Code => "Enter the code Ring sent you.",
+            .Working => "Waiting for Ring…",
+            .Save => "Retry saving the session in Keychain.",
+            _ => "Connect your Ring cameras and doorbells.",
+        }
+        view.text_box("heading", title, .Fill, .Fixed { pt: HEADLINE_H }, heading)
+        view.text_box("intro", intro, .Fill, .Fixed { pt: INTRO_H }, secondary)
+
+        match mode {
+            .Password => {
+                view.text_box("email-label", "Email", .Fill, .Fixed { pt: LABEL_H }, label)
+                view.spacer("email-slot", .Fill, .Fixed { pt: FIELD_H })
+                view.text_box("password-label", "Password", .Fill, .Fixed { pt: LABEL_H }, label)
+                view.spacer("password-slot", .Fill, .Fixed { pt: FIELD_H })
+            },
+            .Code => {
+                view.text_box("code-label", "Verification code", .Fill, .Fixed { pt: LABEL_H }, label)
+                view.spacer("code-slot", .Fill, .Fixed { pt: FIELD_H })
+                view.spacer("code-footer-gap", .Fill, .Fixed { pt: LABEL_H + FIELD_H })
+            },
+            _ => view.spacer("form-gap", .Fill, .Fixed { pt: FORM_H }),
+        }
+
+        let status = if state.input_error {
+            "Could not read that entry. Try again."
+        } else if state.session.problem is .Some(problem) {
+            problem_text(problem)
+        } else { "" }
+        view.text_box("status", status, .Fill, .Fixed { pt: 30.0 }, error)
+        view.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut view =>
+            view.spacer("action-space", .Fill, .Fixed { pt: 0.0 })
+            ui.kit.button(mut view, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, Msg.Action { intent: .Dismiss })
+            if mode.has_field() || mode == .Save {
+                let action: Intent = if mode == .Save { .Refresh } else { .Submit }
+                let caption = if mode == .Code { "Verify" } else if mode == .Save { "Retry Save" } else { "Sign In" }
+                ui.kit.button(mut view, "primary", caption, ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Action { intent: action })
+            }
+        }
+        view.text_box("privacy", "Bling saves your session only in Keychain.", .Fill, .Fixed { pt: 22.0 }, secondary)
+    }
+}

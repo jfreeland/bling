@@ -1,0 +1,26 @@
+Package {
+    name: "bling"
+    version: "0.1.0"
+    entry: "bling.main"
+    src: "src"
+    toolchain: "0.0.30"
+    deps: [
+        Dep { name: "menubar", source: .Git { url: "https://github.com/lucilu1320/blood-menubar", tag: "v0.7.0" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bling_ring_start", "bling_ring_ready_length", "bling_ring_take",
+            "bling_ring_cancel", "bling_ring_device_id", "bling_ring_continuous_ns",
+            "bling_field_show", "bling_field_hide", "bling_field_focus", "bling_field_focus_email",
+            "bling_field_blur", "bling_field_event", "bling_field_take", "bling_field_take_email"
+        ]
+        macos: Link {
+            c_sources: ["native/transport.m", "native/fields.m"]
+            c_flags: ["-std=c11", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Foundation", "AppKit"]
+        }
+    }
+}

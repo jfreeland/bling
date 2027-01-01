@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+version=0.0.30
+sha256=302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
+tools="$root/.toolchain"
+install="$tools/blood-$version"
+
+if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+    echo "Bling requires an Apple Silicon Mac." >&2
+    exit 1
+fi
+
+if [ ! -x "$install/blood" ]; then
+    mkdir -p "$tools"
+    stage=$(mktemp -d "$tools/install.XXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    archive="$stage/blood.tar.gz"
+    curl --fail --silent --show-error --location --retry 2 \
+        "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-macos-arm64.tar.gz" \
+        --output "$archive"
+    printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
+    mkdir "$stage/blood-$version"
+    tar -xzf "$archive" -C "$stage/blood-$version"
+    mv -n "$stage/blood-$version" "$tools/"
+    rm -rf -- "$stage"
+    trap - EXIT
+fi
+
+export BLOOD_TOOLCHAIN=local
+export BLOOD_STD_STORE="$install/std-store"
+# Blood requires its caches outside the source tree.
+cache_key=$(printf '%s' "$root" | shasum -a 256)
+cache_dir=$(getconf DARWIN_USER_TEMP_DIR)
+project_cache="${cache_dir%/}/bling-blood-${cache_key%% *}"
+export BLOOD_PKG_CACHE="$project_cache"
+export BLOOD_CACHE_DIR="$project_cache-build"
+cd "$root"
+exec "$install/blood" "$@"

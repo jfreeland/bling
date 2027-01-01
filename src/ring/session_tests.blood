@@ -1,0 +1,623 @@
+namespace bling.ring
+
+priv const FIXTURE_DEVICE: str = "fixture-device-id"
+priv const CAMERAS_REPLY: str = "{\"doorbots\":[{\"kind\":\"doorbell\",\"id\":1,\"description\":\"Front Door\"}]}"
+priv const TOKEN_REPLY: str = "{\"access_token\":\"fixture-access\",\"refresh_token\":\"rotated-token\",\"expires_in\":60}"
+
+priv struct FixtureState {
+    ticket: u64 = 0,
+    active: bool = false,
+    continuous_ns: u64 = 0,
+    request: Option<Request> = .None,
+    reply: Option<Response> = .None,
+}
+
+priv service TransportFixture {
+    fn ticket() -> u64
+    fn sent() -> Option<Request>
+    fn reply(ticket: u64, status: i32, body: str)
+    fn offline(ticket: u64)
+    fn advance_continuous_seconds(seconds: u64)
+}
+
+priv layer Transport.Fixture(state: Shared<Mutex<FixtureState>>): Transport, TransportFixture {
+    fn start(request: Request) -> u64 {
+        state.with_mutex { mut st =>
+            assert !st.active
+            st.ticket += 1
+            st.active = true
+            st.request = .Some(Request {
+                method: request.method.clone(),
+                url: request.url.clone(),
+                headers_json: request.headers_json.clone(),
+                body: request.body.clone(),
+            })
+            st.ticket
+        }
+    }
+
+    fn poll() -> Option<Response> {
+        state.with_mutex { mut st =>
+            let result = st.reply.take()
+            if result is .Some(response) {
+                if response.ticket == st.ticket {
+                    st.active = false
+                    st.request = .None
+                }
+            }
+            move result
+        }
+    }
+
+    fn cancel() {
+        state.with_mutex { mut st =>
+            st.active = false
+            st.request = .None
+        }
+    }
+
+    fn new_device_id() -> str { FIXTURE_DEVICE }
+    fn ticket() -> u64 { state.with_mutex { st => st.ticket } }
+
+    fn sent() -> Option<Request> {
+        state.with_mutex { st =>
+            match st.request {
+                .Some(request) => .Some(Request {
+                    method: request.method.clone(),
+                    url: request.url.clone(),
+                    headers_json: request.headers_json.clone(),
+                    body: request.body.clone(),
+                }),
+                .None => .None,
+            }
+        }
+    }
+
+    fn reply(ticket: u64, status: i32, body: str) {
+        state.with_mutex { mut st =>
+            st.reply = .Some(Response { ticket, outcome: .Http { status, body: body.clone() } })
+        }
+    }
+
+    fn offline(ticket: u64) {
+        state.with_mutex { mut st =>
+            st.reply = .Some(Response { ticket, outcome: .Offline })
+        }
+    }
+
+    fn advance_continuous_seconds(seconds: u64) {
+        state.with_mutex { mut st =>
+            st.continuous_ns = std.u64.saturating_add(st.continuous_ns, std.u64.saturating_mul(seconds, 1_000_000_000))
+        }
+    }
+
+    fn continuous_ns() -> u64 { state.with_mutex { st => st.continuous_ns } }
+}
+
+priv fn seed_credentials() needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    ui.desktop.CredentialHost.set("local.bling.app.ring", "device-id", std.bytes.of_str(FIXTURE_DEVICE).view_of())?
+    ui.desktop.CredentialHost.set("local.bling.app.ring", "refresh-token", std.bytes.of_str("saved-token").view_of())?
+}
+
+priv fn saved_token() -> str needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError, std.Malformed } {
+    let bytes = ui.desktop.CredentialHost.get("local.bling.app.ring", "refresh-token")?
+    std.text.from_utf8(bytes)?
+}
+
+priv fn sign_in_fixture(mut session: Session) needs { Transport, TransportFixture, ui.desktop.CredentialHost, std.sys.Clock } {
+    session.sign_in("fixture@example.invalid", "pássword")
+    assert session.phase == .Working
+    assert !session.has_session()
+    assert !session.tick()
+    TransportFixture.reply(TransportFixture.ticket(), 200, TOKEN_REPLY)
+    assert session.tick()
+    assert session.phase == .Working
+    assert session.has_session()
+}
+
+test "restore with no saved token stays signed out without creating a device or request" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        session.restore()
+        assert session.phase == .SignedOut
+        assert session.problem.is_none()
+        assert TransportFixture.sent().is_none()
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0
+    }
+}
+
+test "offline restore preserves the saved refresh token and can be retried explicitly" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        assert session.phase == .Working
+        TransportFixture.offline(TransportFixture.ticket())
+        session.tick()
+        assert session.phase == .SignedOut
+        assert session.problem is .Some(.Offline)
+        assert saved_token()? == "saved-token"
+        session.refresh()
+        let .Some(request) = TransportFixture.sent() else { assert false; return }
+        assert std.json.Cursor.new(request.body).field("refresh_token")?.as_str()? == "saved-token"
+        assert std.json.Cursor.new(request.headers_json).field("hardware_id")?.as_str()? == FIXTURE_DEVICE
+    }
+}
+
+test "a rejected refresh requires sign-in and removes the rejected token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        TransportFixture.reply(TransportFixture.ticket(), 401, "{}")
+        session.tick()
+        assert session.phase == .ReauthenticationRequired
+        assert session.problem is .Some(.SessionRejected)
+        assert !ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "refresh-token")
+        assert ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "device-id")
+    }
+}
+
+test "a malformed OAuth 400 during restore preserves the saved token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        TransportFixture.reply(TransportFixture.ticket(), 400, "<html>Bad request</html>")
+        session.tick()
+        assert session.phase == .SignedOut
+        assert session.problem is .Some(.InvalidResponse)
+        assert saved_token()? == "saved-token"
+    }
+}
+
+test "restore cannot replace a missing device ID for an existing token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        ui.desktop.CredentialHost.set("local.bling.app.ring", "refresh-token", std.bytes.of_str("saved-token").view_of())?
+        let session = Session {}
+        session.restore()
+        assert session.phase == .SignedOut
+        assert session.problem is .Some(.SavedCredentialsInvalid)
+        assert saved_token()? == "saved-token"
+        assert TransportFixture.sent().is_none()
+        assert !ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "device-id")
+    }
+}
+
+test "device 401 refreshes once, saves the rotated token, and retries with the new access token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        sign_in_fixture(mut session)
+        TransportFixture.reply(TransportFixture.ticket(), 401, "{}")
+        session.tick()
+        let .Some(refresh) = TransportFixture.sent() else { assert false; return }
+        assert std.json.Cursor.new(refresh.body).field("refresh_token")?.as_str()? == "rotated-token"
+        TransportFixture.reply(TransportFixture.ticket(), 200,
+            "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":60}")
+        session.tick()
+        assert saved_token()? == "new-refresh"
+        let .Some(devices) = TransportFixture.sent() else { assert false; return }
+        assert std.json.Cursor.new(devices.headers_json).field("Authorization")?.as_str()? == "Bearer new-access"
+        assert std.json.Cursor.new(devices.headers_json).field("hardware_id")?.as_str()? == FIXTURE_DEVICE
+        TransportFixture.reply(TransportFixture.ticket(), 401, "{}")
+        session.tick()
+        assert session.has_session()
+        assert session.phase == .SignedIn
+        assert session.problem is .Some(.ServiceUnavailable)
+        assert saved_token()? == "new-refresh"
+        assert TransportFixture.sent().is_none()
+    }
+}
+
+test "explicit refresh avoids using expired access and keeps a saved token across service errors" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        sign_in_fixture(mut session)
+        TransportFixture.reply(TransportFixture.ticket(), 200, CAMERAS_REPLY)
+        session.tick()
+        assert session.cameras.len() == 1
+        TransportFixture.advance_continuous_seconds(61)
+        session.refresh()
+        let .Some(refresh) = TransportFixture.sent() else { assert false; return }
+        assert refresh.url == "https://oauth.ring.com/oauth/token"
+        TransportFixture.reply(TransportFixture.ticket(), 503, "{}")
+        session.tick()
+        assert session.problem is .Some(.ServiceUnavailable)
+        assert saved_token()? == "rotated-token"
+        session.refresh()
+        let .Some(retry) = TransportFixture.sent() else { assert false; return }
+        assert retry.url == "https://oauth.ring.com/oauth/token"
+    }
+}
+
+test "device parse errors differ from empty inventory and allow a camera retry" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        sign_in_fixture(mut session)
+        TransportFixture.reply(TransportFixture.ticket(), 200, "{")
+        session.tick()
+        assert session.phase == .SignedIn
+        assert !session.inventory_ready
+        assert session.problem is .Some(.InvalidResponse)
+        session.refresh()
+        TransportFixture.reply(TransportFixture.ticket(), 200, "{\"doorbots\":[]}")
+        session.tick()
+        assert session.phase == .SignedIn
+        assert session.inventory_ready
+        assert session.cameras.len() == 0
+        assert session.problem.is_none()
+    }
+}
+
+test "invalid two-factor codes keep the challenge and verification retains leading zeros" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        session.sign_in("fixture@example.invalid", "pássword")
+        TransportFixture.reply(TransportFixture.ticket(), 412, "{}")
+        session.tick()
+        assert session.phase == .TwoFactor
+        session.verify("000000")
+        TransportFixture.reply(TransportFixture.ticket(), 400, "{\"error\":\"Invalid Verification Code\"}")
+        session.tick()
+        assert session.phase == .TwoFactor
+        assert session.problem is .Some(.InvalidCode)
+        session.verify("001234")
+        let .Some(verify) = TransportFixture.sent() else { assert false; return }
+        assert std.json.Cursor.new(verify.headers_json).field("2fa-code")?.as_str()? == "001234"
+        assert std.json.Cursor.new(verify.body).field("password")?.as_str()? == "pássword"
+        TransportFixture.reply(TransportFixture.ticket(), 200, TOKEN_REPLY)
+        session.tick()
+        assert saved_token()? == "rotated-token"
+    }
+}
+
+test "late camera completion after sign-out cannot repopulate the camera list" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        sign_in_fixture(mut session)
+        TransportFixture.reply(TransportFixture.ticket(), 200, CAMERAS_REPLY)
+        session.tick()
+        assert session.cameras.len() == 1
+        session.refresh()
+        let late = TransportFixture.ticket()
+        session.sign_out()
+        TransportFixture.reply(late, 200, CAMERAS_REPLY)
+        session.tick()
+        assert session.phase == .SignedOut
+        assert session.cameras.len() == 0
+        assert !session.has_session()
+        assert !ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "refresh-token")
+    }
+}
+
+test "a stale auth completion cannot replace the active sign-in after cancellation" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        session.sign_in("fixture@example.invalid", "initial")
+        let late = TransportFixture.ticket()
+        session.refresh()
+        session.restore()
+        session.sign_in("fixture@example.invalid", "overlapping")
+        assert TransportFixture.ticket() == late
+        session.cancel()
+        session.sign_in("new@example.invalid", "replacement")
+        let current = TransportFixture.ticket()
+        assert current > late
+        TransportFixture.reply(late, 200, TOKEN_REPLY)
+        assert !session.tick()
+        assert session.phase == .Working
+        assert session.cameras.len() == 0
+        assert !ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "refresh-token")
+        TransportFixture.reply(current, 412, "{}")
+        session.tick()
+        assert session.phase == .TwoFactor
+    }
+}
+
+test "late refresh completion after sign-out cannot save a rotated refresh token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        let late = TransportFixture.ticket()
+        session.sign_out()
+        TransportFixture.reply(late, 200, TOKEN_REPLY)
+        session.tick()
+        assert session.phase == .SignedOut
+        assert session.cameras.len() == 0
+        assert TransportFixture.sent().is_none()
+        assert !ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "refresh-token")
+    }
+}
+
+test "Keychain read denial is visible and never starts a request" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        session.restore()
+        assert session.problem is .Some(.KeychainRead { error: .AccessDenied })
+        assert TransportFixture.sent().is_none()
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0
+    }
+}
+
+test "Keychain rotation write denial is visible and retry saves the new token before using it" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        TransportFixture.reply(TransportFixture.ticket(), 200, TOKEN_REPLY)
+        session.tick()
+        assert session.problem is .Some(.KeychainWrite { error: .AccessDenied })
+        assert session.needs_save_retry()
+        assert saved_token()? == "saved-token"
+        assert TransportFixture.sent().is_none()
+        session.refresh()
+        assert saved_token()? == "rotated-token"
+        assert !session.needs_save_retry()
+        let .Some(devices) = TransportFixture.sent() else { assert false; return }
+        assert devices.url == "https://api.ring.com/clients_api/ring_devices"
+    }
+}
+
+test "Keychain delete denial clears local state and blocks restore until deletion succeeds" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        sign_in_fixture(mut session)
+        TransportFixture.reply(TransportFixture.ticket(), 200, CAMERAS_REPLY)
+        session.tick()
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        session.sign_out()
+        assert session.phase == .SignedOut
+        assert session.cameras.len() == 0
+        assert session.problem is .Some(.KeychainDelete { error: .AccessDenied })
+        assert saved_token()? == "rotated-token"
+        session.restore()
+        session.refresh()
+        assert TransportFixture.sent().is_none()
+        assert session.problem is .Some(.KeychainDelete { error: .AccessDenied })
+        session.sign_out()
+        assert session.problem.is_none()
+        assert !ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "refresh-token")
+    }
+}
+
+priv struct SplitClockState {
+    mono_ns: u64 = 0,
+    wall_ns: i64 = 0,
+}
+
+priv service SplitClockCtrl {
+    fn advance_wall_seconds(seconds: i64)
+    fn set_wall_ns(ns: i64)
+}
+
+/// Monotonic time stays paused, as `CLOCK_UPTIME_RAW` does during sleep. Wall time moves independently.
+priv layer SplitClock(state: Shared<Mutex<SplitClockState>>): std.sys.Clock, SplitClockCtrl {
+    fn now() -> u64 { state.with_mutex { st => st.mono_ns } }
+    fn wall() -> std.time.Timestamp { state.with_mutex { st => std.time.Timestamp { ns: st.wall_ns } } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn advance_wall_seconds(seconds: i64) {
+        state.with_mutex { mut st =>
+            st.wall_ns = std.i64.saturating_add(st.wall_ns, std.i64.saturating_mul(seconds, 1_000_000_000))
+        }
+    }
+    fn set_wall_ns(ns: i64) { state.with_mutex { mut st => st.wall_ns = ns } }
+}
+
+test "a structured OAuth error other than invalid_grant preserves the saved refresh token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        TransportFixture.reply(TransportFixture.ticket(), 400, "{\"error\":\"invalid_request\"}")
+        session.tick()
+        assert session.phase == .SignedOut
+        assert session.problem is .Some(.InvalidResponse)
+        assert saved_token()? == "saved-token"
+        session.restore()
+        TransportFixture.reply(TransportFixture.ticket(), 400, "{\"error\":\"invalid_grant\"}")
+        session.tick()
+        assert session.phase == .ReauthenticationRequired
+        assert session.problem is .Some(.SessionRejected)
+        assert !ui.desktop.MemoryCredentialCtrl.contains("local.bling.app.ring", "refresh-token")
+    }
+}
+
+test "a second devices 401 after refresh does not erase the freshly saved token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        sign_in_fixture(mut session)
+        TransportFixture.reply(TransportFixture.ticket(), 401, "{}")
+        session.tick()
+        TransportFixture.reply(TransportFixture.ticket(), 200,
+            "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":60}")
+        session.tick()
+        TransportFixture.reply(TransportFixture.ticket(), 401, "{}")
+        session.tick()
+        assert saved_token()? == "new-refresh"
+        assert session.has_session()
+        assert session.phase == .SignedIn
+        assert !(session.problem is .Some(.SessionRejected))
+        session.refresh()
+        let .Some(retry) = TransportFixture.sent() else { assert false; return }
+        assert std.json.Cursor.new(retry.body).field("refresh_token")?.as_str()? == "new-refresh"
+    }
+}
+
+test "a refresh token beyond the Keychain limit is rejected without replacing the saved token" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        let token = std.text.repeat("x", ui.desktop.MAX_CREDENTIAL_SECRET_BYTES + 1)
+        TransportFixture.reply(TransportFixture.ticket(), 200,
+            "{\"access_token\":\"fixture-access\",\"refresh_token\":\"${token}\",\"expires_in\":60}")
+        session.tick()
+        assert session.problem is .Some(.InvalidResponse)
+        assert !session.needs_save_retry()
+        assert !session.has_session()
+        assert saved_token()? == "saved-token"
+        session.refresh()
+        let .Some(retry) = TransportFixture.sent() else { assert false; return }
+        assert std.json.Cursor.new(retry.body).field("refresh_token")?.as_str()? == "saved-token"
+    }
+}
+
+test "explicit cancel drops an unsaved login token but does not abort startup restore" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        assert !session.sign_in_active()
+        session.cancel()
+        assert session.phase == .Working
+        assert TransportFixture.sent().is_some()
+        TransportFixture.offline(TransportFixture.ticket())
+        session.tick()
+        session.sign_in("fixture@example.invalid", "pássword")
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        TransportFixture.reply(TransportFixture.ticket(), 200, TOKEN_REPLY)
+        session.tick()
+        assert session.needs_save_retry()
+        assert session.sign_in_active()
+        session.cancel()
+        assert !session.needs_save_retry()
+        assert !session.sign_in_active()
+        assert saved_token()? == "saved-token"
+        session.refresh()
+        let .Some(retry) = TransportFixture.sent() else { assert false; return }
+        assert std.json.Cursor.new(retry.body).field("refresh_token")?.as_str()? == "saved-token"
+    }
+}
+
+test "UI cancellation preserves a staged restore token and only abandons an interactive sign-in" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        seed_credentials()?
+        let session = Session {}
+        session.restore()
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        TransportFixture.reply(TransportFixture.ticket(), 200, TOKEN_REPLY)
+        session.tick()
+        assert session.needs_save_retry()
+        assert !session.sign_in_active()
+        session.cancel()
+        assert session.needs_save_retry()
+        assert saved_token()? == "saved-token"
+        session.refresh()
+        assert saved_token()? == "rotated-token"
+        assert !session.needs_save_retry()
+    }
+}
+
+test "a malformed verification response stays a challenge and is not a credential rejection" {
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), ui.desktop.CredentialHost.Memory, std.sys.Clock.Fixed } {
+        let session = Session {}
+        session.sign_in("fixture@example.invalid", "pássword")
+        TransportFixture.reply(TransportFixture.ticket(), 400, "<html>Bad request</html>")
+        session.tick()
+        assert session.phase == .SignedOut
+        assert session.problem is .Some(.InvalidResponse)
+        session.sign_in("fixture@example.invalid", "pássword")
+        TransportFixture.reply(TransportFixture.ticket(), 412, "{}")
+        session.tick()
+        session.verify("001234")
+        TransportFixture.reply(TransportFixture.ticket(), 400, "<html>Bad request</html>")
+        session.tick()
+        assert session.phase == .TwoFactor
+        assert session.problem is .Some(.InvalidResponse)
+        session.verify("001234")
+        TransportFixture.reply(TransportFixture.ticket(), 401, "{}")
+        session.tick()
+        assert session.phase == .SignedOut
+        assert session.problem is .Some(.CredentialsRejected)
+    }
+}
+
+test "token lifetime follows the continuous clock, not wall time or paused uptime" {
+    let clocks = Shared.new_mutex(SplitClockState { wall_ns: 1_000_000_000 })
+    defer Shared.release_mutex(move clocks)
+    let fixture = Shared.new_mutex(FixtureState {})
+    defer Shared.release_mutex(move fixture)
+    provide { Transport.Fixture(fixture), SplitClock(clocks), ui.desktop.CredentialHost.Memory } {
+        let session = Session {}
+        sign_in_fixture(mut session)
+        TransportFixture.reply(TransportFixture.ticket(), 200, CAMERAS_REPLY)
+        session.tick()
+        SplitClockCtrl.advance_wall_seconds(120)
+        session.refresh()
+        let .Some(devices) = TransportFixture.sent() else { assert false; return }
+        assert devices.url == "https://api.ring.com/clients_api/ring_devices"
+        TransportFixture.reply(TransportFixture.ticket(), 200, CAMERAS_REPLY)
+        session.tick()
+        SplitClockCtrl.set_wall_ns(0)
+        TransportFixture.advance_continuous_seconds(61)
+        session.refresh()
+        let .Some(refresh) = TransportFixture.sent() else { assert false; return }
+        assert refresh.url == "https://oauth.ring.com/oauth/token"
+    }
+}
+
+priv fn require_storable<T: std.Storable>(_state: T) {}
+
+test "live transport ABI rejects a disallowed route locally and generates UUIDs" {
+    require_storable(Session {})
+    provide { Session.Live } {
+        assert Transport.poll().is_none()
+        let first_id = Transport.new_device_id()
+        assert first_id.len() == 36
+        assert first_id != Transport.new_device_id()
+        // The URL is malformed as well as disallowed: it cannot hit any server.
+        let ticket = Transport.start(Request { method: "GET", url: "", headers_json: "{}", body: "" })
+        assert ticket > 0
+        let .Some(response) = Transport.poll() else { assert false; return }
+        assert response.ticket == ticket
+        assert response.outcome is .InvalidResponse
+        Transport.cancel()
+        assert Transport.poll().is_none()
+    }
+}

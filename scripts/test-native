@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/bling-native.XXXXXX")
+trap 'rm -f -- "$work/transport-test" "$work/fields-test"; rmdir -- "$work"' EXIT
+
+xcrun clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc \
+    -Wall -Wextra -Werror -framework Foundation \
+    "$root/tests/transport_test.m" -o "$work/transport-test"
+"$work/transport-test"
+
+xcrun clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc \
+    -Wall -Wextra -Werror -framework AppKit \
+    "$root/tests/fields_test.m" "$root/native/fields.m" -o "$work/fields-test"
+"$work/fields-test"
