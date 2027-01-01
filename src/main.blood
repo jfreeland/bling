@@ -44,12 +44,13 @@ fn focus_requested_control(mut app: ui.app.Runner<ui.app.Main, Msg>, mut state: 
 }
 
 pub fn main() {
-    provide { menubar.Host, ui.WindowHost, ring.Session.Live, FieldSys, FieldEntry.Live } {
+    provide { menubar.Host, ui.WindowHost, ring.Session.Live, FieldSys, FieldEntry.Live, LiveSys } {
         let tray = menubar.open()
         defer tray.close()
         let app = ui.app.Runner.open<ui.app.Main, Msg>()
         defer app.close()
         defer FieldSys.hide()
+        defer LiveSys.shutdown()
         app.set_quit_policy(.Explicit)
 
         let state = State {}
@@ -65,6 +66,7 @@ pub fn main() {
             if tray_intent is .Some(intent) { state.queue(intent) }
             state.prepare_turn()
             if state.intent.take() is .Some(intent) {
+                if intent is .SignOut || intent is .Play { .. } { LiveSys.stop() }
                 apply_action(mut state, intent, attached)
                 app.invalidate(ui.app.MAIN)
                 app.wake_now()
@@ -74,9 +76,11 @@ pub fn main() {
                 app.invalidate(ui.app.MAIN)
             }
             if state.session.tick() {
+                if !state.session.has_session() { LiveSys.stop() }
                 app.invalidate(ui.app.MAIN)
                 app.wake_now()
             }
+            state.launch_live()
             state.close_completed_panel()
 
             let mode = form_mode(state)

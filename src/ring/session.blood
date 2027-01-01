@@ -61,6 +61,20 @@ pub fn Session.new() -> Session { Session {} }
 /// True once authorization is saved, even while the camera list is loading.
 pub fn Session.has_session(s: Session) -> bool { s.signed_in }
 
+pub struct LiveAccess {
+    pub token: str,
+    pub device_id: str,
+}
+
+pub fn Session.has_live_access(s: Session) -> bool needs { Transport } {
+    s.signed_in && s.access_usable()
+}
+
+pub fn Session.live_access(s: Session) -> Option<LiveAccess> needs { Transport } {
+    if !s.has_live_access() { return .None }
+    .Some(LiveAccess { token: s.access_token.clone(), device_id: s.device_id.clone() })
+}
+
 /// `refresh` will retry saving an already issued token before another HTTP request.
 pub fn Session.needs_save_retry(s: Session) -> bool { s.staged.is_some() }
 

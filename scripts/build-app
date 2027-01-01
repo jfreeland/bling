@@ -5,11 +5,32 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 dist="$root/dist"
 mkdir -p "$dist"
 work=$(mktemp -d "$dist/build.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+cleanup() {
+    if [ -d "$work/previous.app" ] && [ ! -d "$dist/Bling.app" ]; then
+        if ! mv "$work/previous.app" "$dist/Bling.app"; then
+            printf 'Previous app remains at %s\n' "$work/previous.app" >&2
+            return
+        fi
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 
 app="$work/Bling.app"
-mkdir -p "$app/Contents/MacOS"
+frameworks="$app/Contents/Frameworks"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$frameworks"
+webrtc=$(sh "$root/scripts/webrtc")
 "$root/scripts/blood" build bling.main --target arm64-apple-macosx15.0 -o "$app/Contents/MacOS/Bling"
+ditto "$webrtc/WebRTC.framework" "$frameworks/WebRTC.framework"
+lipo "$webrtc/WebRTC.framework/WebRTC" -thin arm64 -output "$work/WebRTC"
+mv "$work/WebRTC" "$frameworks/WebRTC.framework/Versions/Current/WebRTC"
+cp "$webrtc/../LICENSE" "$app/Contents/Resources/WebRTC-LICENSE.txt"
+cp "$root/LICENSE" "$app/Contents/Resources/Bling-LICENSE.txt"
+xcrun clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc \
+    -Wall -Wextra -Werror -dynamiclib -fvisibility=hidden \
+    -F"$webrtc" -framework AppKit -framework Foundation -framework WebRTC \
+    -Wl,-rpath,@loader_path -Wl,-install_name,@rpath/libBlingLive.dylib \
+    "$root/native/live.m" -o "$frameworks/libBlingLive.dylib"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,8 +55,13 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+codesign --force --sign - "$frameworks/WebRTC.framework"
+codesign --force --sign - "$frameworks/libBlingLive.dylib"
 codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
 
-rm -rf -- "$dist/Bling.app"
+if [ -d "$dist/Bling.app" ]; then
+    mv "$dist/Bling.app" "$work/previous.app"
+fi
 mv "$app" "$dist/"
 printf 'Built %s\n' "$dist/Bling.app"

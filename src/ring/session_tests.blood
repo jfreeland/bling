@@ -230,7 +230,9 @@ test "explicit refresh avoids using expired access and keeps a saved token acros
         TransportFixture.reply(TransportFixture.ticket(), 200, CAMERAS_REPLY)
         session.tick()
         assert session.cameras.len() == 1
+        assert session.live_access().is_some()
         TransportFixture.advance_continuous_seconds(61)
+        assert session.live_access().is_none()
         session.refresh()
         let .Some(refresh) = TransportFixture.sent() else { assert false; return }
         assert refresh.url == "https://oauth.ring.com/oauth/token"

@@ -7,13 +7,15 @@ pub struct State {
     pub intent: Option<Intent> = .None
     pub focus_request: Option<ControlFocus> = .None
     pub input_error: bool = false
+    live_camera: Option<i64> = .None
+    live_error: bool = false
     panel_error: bool = false
     panel_error_shown: bool = false
     restoring: bool = false
 }
 
 @derive(Copy, Eq)
-pub enum Intent { Open, Dismiss, Submit, Refresh, SignOut }
+pub enum Intent { Open, Dismiss, Submit, Refresh, SignOut, Play { id: i64 } }
 
 pub enum Msg {
     Action { intent: Intent }
@@ -30,6 +32,7 @@ fn draw_menu(mut bar: menubar.Bar, state: State, mut intent: Option<Intent>) {
         if bar.item("Retry Sign Out") { intent = .Some(.SignOut) }
     } else if session.has_session() {
         bar.note("Ring Cameras")
+        if state.live_error { bar.note("Could not open the live player. Try the camera again.") }
         if session.phase == .Working {
             bar.note("Loading cameras…")
         } else if session.problem.is_some() {
@@ -40,7 +43,9 @@ fn draw_menu(mut bar: menubar.Bar, state: State, mut intent: Option<Intent>) {
                 for index in 0..session.cameras.len() {
                     let camera = session.cameras[index]
                     let kind = if camera.kind == .Doorbell { "Doorbell" } else { "Camera" }
-                    bar.note("${camera.name} — $kind")
+                    if bar.item("${camera.name} — $kind", id: "camera-${camera.id}") {
+                        intent = .Some(.Play { id: camera.id })
+                    }
                 }
             }
             if bar.item("Refresh Cameras") { intent = .Some(.Refresh) }
@@ -150,7 +155,15 @@ fn State.apply_intent(mut state: State, intent: Intent, secret: str)
             }
         },
         .Refresh => state.session.refresh(),
+        .Play { id } => {
+            if !state.session.has_session() { return }
+            state.live_error = false
+            state.live_camera = .Some(id)
+            if !state.session.has_live_access() { state.session.refresh() }
+        },
         .SignOut => {
+            state.live_camera = .None
+            state.live_error = false
             state.session.sign_out()
             state.restoring = false
             state.close_panel()

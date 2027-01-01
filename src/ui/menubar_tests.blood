@@ -82,7 +82,7 @@ test "Sign In retries a failed panel open" {
     assert !bar.show().contains("Could not open the sign-in panel")
 }
 
-test "the signed-in menu shows named doorbells and cameras as informational rows" {
+test "the signed-in menu selects real camera IDs" {
     let state = State {}
     let fixture = Shared.new_mutex(UiFixture {})
     defer Shared.release_mutex(move fixture)
@@ -99,6 +99,8 @@ test "the signed-in menu shows named doorbells and cameras as informational rows
     assert signed_in.contains("Garden — Camera")
     assert !signed_out.contains("Front Door")
     assert !menu(state).takes_clicks
+    assert choose(state, "camera-1") is .Some(.Play { id: 1 })
+    assert choose(state, "camera-2") is .Some(.Play { id: 2 })
     assert choose(state, "Refresh Cameras") is .Some(.Refresh)
     assert choose(state, "Sign Out") is .Some(.SignOut)
 }

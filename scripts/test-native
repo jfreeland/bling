@@ -3,7 +3,7 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/bling-native.XXXXXX")
-trap 'rm -f -- "$work/transport-test" "$work/fields-test"; rmdir -- "$work"' EXIT
+trap 'rm -f -- "$work/transport-test" "$work/fields-test" "$work/live-test"; rmdir -- "$work"' EXIT
 
 xcrun clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc \
     -Wall -Wextra -Werror -framework Foundation \
@@ -14,3 +14,9 @@ xcrun clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc \
     -Wall -Wextra -Werror -framework AppKit \
     "$root/tests/fields_test.m" "$root/native/fields.m" -o "$work/fields-test"
 "$work/fields-test"
+
+webrtc=$(sh "$root/scripts/webrtc")
+xcrun clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc \
+    -Wall -Wextra -Werror -F"$webrtc" -framework AppKit -framework CoreVideo -framework WebRTC \
+    "-Wl,-rpath,$webrtc" "$root/tests/live_test.m" -o "$work/live-test"
+"$work/live-test"

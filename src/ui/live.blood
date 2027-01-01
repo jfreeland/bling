@@ -1,0 +1,30 @@
+namespace bling
+
+extern service LiveSys {
+    fn open(id: i64, portrait: bool, name: [u8], token: [u8], device: [u8]) -> bool = "bling_play_camera"
+    fn stop() = "bling_stop_camera"
+    fn shutdown() = "bling_shutdown_player"
+}
+
+fn State.launch_live(mut state: State) needs { LiveSys, ring.Transport } {
+    if state.session.phase == .Working { return }
+    let .Some(id) = state.live_camera.take() else { return }
+    if state.session.problem.is_some() { return }
+    let .Some(auth) = state.session.live_access() else {
+        state.live_error = true
+        return
+    }
+    let token = std.bytes.of_str(auth.token)
+    std.text.zeroize(mut auth.token)
+    defer std.Vec.zeroize(mut token)
+    for index in 0..state.session.cameras.len() {
+        let camera = state.session.cameras[index]
+        if camera.id == id {
+            let name = std.bytes.of_str(camera.name)
+            let device = std.bytes.of_str(auth.device_id)
+            state.live_error = !LiveSys.open(id, camera.kind == .Doorbell, name.view_of(), token.view_of(), device.view_of())
+            return
+        }
+    }
+    state.live_error = true
+}

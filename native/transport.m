@@ -3,23 +3,10 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include "ring_http.h"
 
 enum { RingOffline = -1, RingBadResponse = -2, RingRedirect = -3, RingTooLarge = -4, RingFailed = -5 };
 static const NSUInteger ringBodyLimit = 1024 * 1024;
-
-static NSURLSessionConfiguration *ringConfiguration(void) {
-    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    configuration.URLCache = nil;
-    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    configuration.URLCredentialStorage = nil;
-    configuration.HTTPCookieStorage = nil;
-    configuration.HTTPShouldSetCookies = NO;
-    configuration.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-    configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
-    configuration.timeoutIntervalForRequest = 15;
-    configuration.timeoutIntervalForResource = 30;
-    return configuration;
-}
 
 static BOOL matches(const uint8_t *bytes, size_t length, const char *literal) {
     return length == strlen(literal) && memcmp(bytes, literal, length) == 0;
@@ -153,10 +140,7 @@ static NSURLRequest *ringRequest(const uint8_t *method, size_t methodLength,
     (void)task;
     // Use macOS server trust and hostname verification. Do not supply any
     // ambient, proposed, or client credentials for other authentication.
-    BOOL serverTrust = [challenge.protectionSpace.authenticationMethod
-        isEqualToString:NSURLAuthenticationMethodServerTrust];
-    completion(serverTrust ? NSURLSessionAuthChallengePerformDefaultHandling
-                           : NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    completion(ringTrust(challenge), nil);
 }
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task

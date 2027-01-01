@@ -15,10 +15,11 @@ Package {
             "bling_ring_start", "bling_ring_ready_length", "bling_ring_take",
             "bling_ring_cancel", "bling_ring_device_id", "bling_ring_continuous_ns",
             "bling_field_show", "bling_field_hide", "bling_field_focus", "bling_field_focus_email",
-            "bling_field_blur", "bling_field_event", "bling_field_take", "bling_field_take_email"
+            "bling_field_blur", "bling_field_event", "bling_field_take", "bling_field_take_email",
+            "bling_play_camera", "bling_stop_camera", "bling_shutdown_player"
         ]
         macos: Link {
-            c_sources: ["native/transport.m", "native/fields.m"]
+            c_sources: ["native/transport.m", "native/fields.m", "native/live_bridge.m"]
             c_flags: ["-std=c11", "-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["Foundation", "AppKit"]
         }
